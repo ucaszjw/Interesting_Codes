@@ -325,3 +325,30 @@ func TestSplitForChunksKeepsSlurTogether(t *testing.T) {
 		t.Fatalf("slur split across chunks: head=%d slur=%d", chunkOf[14], chunkOf[15])
 	}
 }
+
+func TestAddSongDisambiguatesWithArtist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "songs.json")
+	if err := InitCatalog(path); err != nil {
+		t.Fatal(err)
+	}
+	notes := []Note{{MIDI: 60, Beats: 1, Lyric: "白"}}
+	if err := AddSong(path, Song{Name: "同名", Artist: "甲", BPM: 100, Notes: notes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddSong(path, Song{Name: "同名", Artist: "乙", BPM: 100, Notes: notes}); err != nil {
+		t.Fatalf("same title with another artist should be allowed: %v", err)
+	}
+	if err := AddSong(path, Song{Name: "同名", Artist: "甲", BPM: 100, Notes: notes}); err == nil {
+		t.Fatal("same title and artist should be rejected")
+	}
+	if m := Matches("同名"); len(m) != 2 {
+		t.Fatalf("matches = %d, want 2", len(m))
+	}
+	if _, ok := Find("同名"); ok {
+		t.Fatal("bare title with two versions must stay ambiguous")
+	}
+	s, ok := Find("同名 - 乙")
+	if !ok || s.Artist != "乙" {
+		t.Fatalf("Find(label) = %+v, %v", s, ok)
+	}
+}

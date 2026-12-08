@@ -1514,3 +1514,46 @@ func TestParseScoreHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestSingAsksWhichVersionForSameTitle(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "songs.json")
+	data := `{"songs":[
+	  {"name":"白月光","artist":"张信哲","bpm":80,"notes":[{"midi":60,"beats":1,"lyric":"白"}]},
+	  {"name":"白月光","artist":"某歌手","bpm":80,"notes":[{"midi":62,"beats":1,"lyric":"月"}]}
+	]}`
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sing.InitCatalog(path); err != nil {
+		t.Fatal(err)
+	}
+	defer sing.InitCatalog("")
+	done := make(chan string, 1)
+	b.singer = &fakeSinger{songs: sing.Songs(), rendered: done}
+
+	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 白月光", ReplyCtx: "ctx"})
+	got := p.messages()[len(p.messages())-1]
+	if !strings.Contains(got, "白月光 - 张信哲") || !strings.Contains(got, "白月光 - 某歌手") {
+		t.Fatalf("ambiguous reply = %q", got)
+	}
+	select {
+	case name := <-done:
+		t.Fatalf("ambiguous title should not render, got %q", name)
+	default:
+	}
+
+	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 白月光 张信哲", ReplyCtx: "ctx"})
+	select {
+	case name := <-done:
+		if name != "白月光 - 张信哲" {
+			t.Fatalf("rendered %q", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("render was not called")
+	}
+}

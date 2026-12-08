@@ -88,6 +88,20 @@ func BuildDiffSingerRequest(s Song) (lyrics, notes, durations string) {
 // Songs returns the names of the available songs.
 func (d *DiffSinger) Songs() []string { return Songs() }
 
+// Cached reports whether the song's MP3 is already on disk.
+func (d *DiffSinger) Cached(name string) bool {
+	s, ok := Find(name)
+	if !ok {
+		return false
+	}
+	dir := d.Dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	_, err := os.Stat(filepath.Join(dir, s.slug()+"-diffsinger-v1.mp3"))
+	return err == nil
+}
+
 // Render produces (and caches) an MP3 for the named song.
 func (d *DiffSinger) Render(ctx context.Context, name string) ([]byte, error) {
 	s, ok := Find(name)
@@ -98,7 +112,7 @@ func (d *DiffSinger) Render(ctx context.Context, name string) ([]byte, error) {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	cache := filepath.Join(dir, s.Name+"-diffsinger-v1.mp3")
+	cache := filepath.Join(dir, s.slug()+"-diffsinger-v1.mp3")
 	if data, err := os.ReadFile(cache); err == nil {
 		return data, nil
 	}

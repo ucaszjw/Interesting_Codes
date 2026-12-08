@@ -12,10 +12,11 @@ import (
 
 // MusicXMLOptions controls how an OMR-generated MusicXML file becomes a Song.
 type MusicXMLOptions struct {
-	Name  string  // override the title from the file
-	BPM   float64 // 0 means "use 72"
-	Key   string  // printed key, e.g. "1=A4"; empty means read it from the file
-	Shift int     // extra semitones, applied after the key correction
+	Name   string  // override the title from the file
+	Artist string  // optional performer, disambiguates same-titled songs
+	BPM    float64 // 0 means "use 72"
+	Key    string  // printed key, e.g. "1=A4"; empty means read it from the file
+	Shift  int     // extra semitones, applied after the key correction
 }
 
 type xmlScore struct {
@@ -180,7 +181,7 @@ func ParseMusicXML(data []byte, opts MusicXMLOptions) (Song, error) {
 	transpose(notes, shift)
 	foldRange(notes)
 
-	return Song{Name: name, BPM: bpm, Notes: notes}, nil
+	return Song{Name: name, Artist: strings.TrimSpace(opts.Artist), BPM: bpm, Notes: notes}, nil
 }
 
 func (s xmlScore) title() string {

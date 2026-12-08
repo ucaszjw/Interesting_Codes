@@ -65,7 +65,7 @@ func ReloadCatalog() error {
 	for _, song := range extra {
 		replaced := false
 		for i := range merged {
-			if merged[i].Name == song.Name {
+			if strings.EqualFold(merged[i].Label(), song.Label()) {
 				merged[i] = song
 				replaced = true
 				break
@@ -97,12 +97,12 @@ func allSongs() []Song {
 	return out
 }
 
-// Songs returns the names of all available songs.
+// Songs returns the labels ("title" or "title - artist") of all songs.
 func Songs() []string {
 	all := allSongs()
 	names := make([]string, 0, len(all))
 	for _, s := range all {
-		names = append(names, s.Name)
+		names = append(names, s.Label())
 	}
 	return names
 }
@@ -192,12 +192,13 @@ func AddSong(path string, s Song) error {
 		return fmt.Errorf("曲库文件没配置")
 	}
 	s.Name = strings.TrimSpace(s.Name)
+	s.Artist = strings.TrimSpace(s.Artist)
 	if err := ValidateSong(s); err != nil {
 		return err
 	}
 	for _, existing := range allSongs() {
-		if existing.Name == s.Name {
-			return fmt.Errorf("已经有《%s》了，换个名字或者先删掉旧的", s.Name)
+		if strings.EqualFold(existing.Label(), s.Label()) {
+			return fmt.Errorf("已经有《%s》了，换个名字、补个歌手名，或者先删掉旧的", s.Label())
 		}
 	}
 	var f songFile
@@ -209,8 +210,8 @@ func AddSong(path string, s Song) error {
 		return err
 	}
 	for _, existing := range f.Songs {
-		if strings.TrimSpace(existing.Name) == s.Name {
-			return fmt.Errorf("已经有《%s》了", s.Name)
+		if strings.EqualFold(strings.TrimSpace(existing.Label()), s.Label()) {
+			return fmt.Errorf("已经有《%s》了", s.Label())
 		}
 	}
 	f.Songs = append(f.Songs, s)

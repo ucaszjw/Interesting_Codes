@@ -31,11 +31,27 @@ type Note struct {
 	Lyric string  `json:"lyric"` // one or two characters
 }
 
-// Song is a hard-coded melody.
+// Song is a hard-coded melody. Artist disambiguates same-titled songs.
 type Song struct {
-	Name  string  `json:"name"`
-	BPM   float64 `json:"bpm"`
-	Notes []Note  `json:"notes"`
+	Name   string  `json:"name"`
+	Artist string  `json:"artist,omitempty"`
+	BPM    float64 `json:"bpm"`
+	Notes  []Note  `json:"notes"`
+}
+
+// Label is how a song is shown and looked up: "title" or "title - artist".
+func (s Song) Label() string {
+	name := strings.TrimSpace(s.Name)
+	artist := strings.TrimSpace(s.Artist)
+	if artist == "" {
+		return name
+	}
+	return name + " - " + artist
+}
+
+// slug is the label in a form that is safe inside a file name.
+func (s Song) slug() string {
+	return strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(s.Label())
 }
 
 // Renderer turns a Song into an MP3 and caches the result.
@@ -81,26 +97,62 @@ var builtinSongs = []Song{
 func (r *Renderer) Songs() []string { return Songs() }
 
 // Find returns a song by exact name or unique substring.
-func Find(name string) (Song, bool) {
-	name = strings.TrimSpace(name)
-	if name == "" {
+// Matches returns songs whose label, title or "title artist" matches the query.
+// An exact title match wins over substrings, so "白月光" can return two versions.
+func Matches(query string) []Song {
+	q := matchKey(query)
+	if q == "" {
+		return nil
+	}
+	var exact, partial []Song
+	for _, s := range allSongs() {
+		label := matchKey(s.Label())
+		name := matchKey(s.Name)
+		switch {
+		case label == q || name == q:
+			exact = append(exact, s)
+		case strings.Contains(label, q), strings.Contains(name, q):
+			partial = append(partial, s)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return partial
+}
+
+// matchKey folds case and separators so "白月光 张信哲", "白月光-张信哲" and
+// "白月光·张信哲" all mean the same thing.
+func matchKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.NewReplacer(" ", "", "\t", "", "-", "", "—", "", "–", "", "·", "", "/", "", "／", "", "（", "", "）", "", "(", "", ")", "").Replace(s)
+}
+
+// Find returns the one song matching query. Two same-titled songs make it
+// ambiguous, so callers should list Matches instead of guessing.
+func Find(query string) (Song, bool) {
+	m := Matches(query)
+	if len(m) != 1 {
 		return Song{}, false
 	}
-	all := allSongs()
-	for _, s := range all {
-		if s.Name == name {
-			return s, true
-		}
-	}
-	for _, s := range all {
-		if strings.Contains(s.Name, name) {
-			return s, true
-		}
-	}
-	return Song{}, false
+	return m[0], true
 }
 
 // Render produces an MP3 for the named song, reusing the cache when present.
+// Cached reports whether the song's MP3 is already on disk.
+func (r *Renderer) Cached(name string) bool {
+	s, ok := Find(name)
+	if !ok {
+		return false
+	}
+	dir := r.Dir
+	if dir == "" {
+		dir = filepath.Join("data", "songs")
+	}
+	_, err := os.Stat(filepath.Join(dir, cacheKey(s, r.Voice)))
+	return err == nil
+}
+
 func (r *Renderer) Render(ctx context.Context, name string) ([]byte, error) {
 	song, ok := Find(name)
 	if !ok {
@@ -312,7 +364,7 @@ func cacheKey(s Song, voice string) string {
 	if voice == "" {
 		voice = "default"
 	}
-	return fmt.Sprintf("%s-%s-%s.mp3", s.Name, voice, cacheVersion)
+	return fmt.Sprintf("%s-%s-%s.mp3", s.slug(), voice, cacheVersion)
 }
 
 // wavDuration reads the duration out of a WAV file without decoding it.

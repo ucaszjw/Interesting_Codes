@@ -231,6 +231,7 @@ var toolDefs = []llm.Tool{
 			"每个音对应一个歌词字；一个字拖多个音（拖腔）时，后续音也各写一个音符、lyric 写 \"-\" 表示延续上一个字。",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
           "name":{"type":"string","description":"歌名"},
+          "artist":{"type":"string","description":"可选，歌手；同名歌不同版本时用它区分"},
           "bpm":{"type":"number","description":"速度，常用 80~140"},
           "notes":{"type":"array","description":"按时间顺序的音符，每个元素一个音节","items":{"type":"object","properties":{
             "midi":{"type":"integer","description":"MIDI 音高：60=C4、62=D4、64=E4、65=F4、67=G4、69=A4、72=C5"},
@@ -247,6 +248,7 @@ var toolDefs = []llm.Tool{
 		Parameters: json.RawMessage(`{"type":"object","properties":{
           "url":{"type":"string","description":"简谱图片的 http(s) 直链"},
           "title":{"type":"string","description":"可选，歌名；不给就用谱面标题"},
+          "artist":{"type":"string","description":"可选，歌手；同名歌不同版本时用它区分"},
           "key":{"type":"string","description":"可选，谱面调号，如 1=A、1=G；不给就从图里认"},
           "bpm":{"type":"number","description":"可选，速度；不给按 72"}
         },"required":["url"]}`),
@@ -961,9 +963,10 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			return "曲库文件没配置（config.toml [sing] song_file）"
 		}
 		var args struct {
-			Name  string  `json:"name"`
-			BPM   float64 `json:"bpm"`
-			Notes []struct {
+			Name   string  `json:"name"`
+			Artist string  `json:"artist"`
+			BPM    float64 `json:"bpm"`
+			Notes  []struct {
 				MIDI  float64 `json:"midi"`
 				Beats float64 `json:"beats"`
 				Lyric string  `json:"lyric"`
@@ -972,7 +975,7 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
 			return "参数错误：" + err.Error()
 		}
-		song := sing.Song{Name: strings.TrimSpace(args.Name), BPM: args.BPM}
+		song := sing.Song{Name: strings.TrimSpace(args.Name), Artist: strings.TrimSpace(args.Artist), BPM: args.BPM}
 		for _, n := range args.Notes {
 			song.Notes = append(song.Notes, sing.Note{
 				MIDI:  int(n.MIDI + 0.5),
@@ -1000,10 +1003,11 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			return "曲库文件没配置（config.toml [sing] song_file）"
 		}
 		var args struct {
-			URL   string  `json:"url"`
-			Title string  `json:"title"`
-			Key   string  `json:"key"`
-			BPM   float64 `json:"bpm"`
+			URL    string  `json:"url"`
+			Title  string  `json:"title"`
+			Artist string  `json:"artist"`
+			Key    string  `json:"key"`
+			BPM    float64 `json:"bpm"`
 		}
 		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || strings.TrimSpace(args.URL) == "" {
 			return "缺少 url"
@@ -1033,7 +1037,7 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 				}
 			}
 		}
-		song, err := sing.ParseMusicXML(xmlData, sing.MusicXMLOptions{Name: args.Title, BPM: bpm, Key: key})
+		song, err := sing.ParseMusicXML(xmlData, sing.MusicXMLOptions{Name: args.Title, Artist: args.Artist, BPM: bpm, Key: key})
 		if err != nil {
 			return "识谱结果解析失败：" + err.Error()
 		}
@@ -1360,7 +1364,7 @@ var helpEntries = []helpEntry{
 	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
 		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
 	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
-		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
 	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
 		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
 	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",
@@ -1449,6 +1453,16 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 	}
 	song, ok := sing.Find(arg)
 	if !ok {
+		if matches := sing.Matches(arg); len(matches) > 1 {
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "《%s》有好几个版本：\n", arg)
+			for _, m := range matches {
+				fmt.Fprintf(&sb, "- %s\n", m.Label())
+			}
+			sb.WriteString("发 /sing 歌名 - 歌手 选一个；也可以先 /sing 看全部序号再按序号点")
+			_ = p.Reply(ctx, msg.ReplyCtx, sb.String())
+			return true
+		}
 		_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("曲库里没有《%s》，我去找谱子，找到就加进曲库；找不到会直说。", arg))
 		msg.Content = fmt.Sprintf("我想点《%s》，但曲库里没有。帮我找这首歌的简谱加进去："+
 			"先 image_search「%s 简谱 歌词」找干净的歌词简谱图片（六线谱、吉他谱、古筝谱、钢琴双手谱一律不要）；"+
@@ -1482,7 +1496,7 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 
 	replyCtx := msg.ReplyCtx
 	sessionKey := msg.SessionKey
-	_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("在录《%s》了，等几十秒 🐋", song.Name))
+	_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("在录《%s》了，等几十秒 🐋", song.Label()))
 	go func() {
 		defer func() {
 			b.singMu.Lock()
@@ -1491,11 +1505,11 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 		}()
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		audio, err := b.singer.Render(bg, song.Name)
+		audio, err := b.singer.Render(bg, song.Label())
 		fellBack := false
 		if err != nil && b.singFallback != nil {
 			slog.Warn("sing: diffsinger failed, falling back", "song", song.Name, "error", err)
-			audio, err = b.singFallback.Render(bg, song.Name)
+			audio, err = b.singFallback.Render(bg, song.Label())
 			fellBack = err == nil
 		}
 		if err != nil {
