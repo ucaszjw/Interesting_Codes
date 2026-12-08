@@ -123,10 +123,18 @@ type wireMessage struct {
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 }
 
+type wireThinking struct {
+	Type string `json:"type"`
+}
+
 type wireRequest struct {
 	Model    string        `json:"model"`
 	Messages []wireMessage `json:"messages"`
 	Tools    []Tool        `json:"tools,omitempty"`
+	// Thinking can be disabled for vision/classification calls: the model
+	// otherwise burns minutes of reasoning before answering "what is on
+	// this image".
+	Thinking *wireThinking `json:"thinking,omitempty"`
 }
 
 type wireResponse struct {
@@ -152,7 +160,15 @@ func (c *Client) Chat(ctx context.Context, system string, msgs []Message) (*Resp
 
 // ChatWithTools sends one request and returns text and/or requested tool calls.
 func (c *Client) ChatWithTools(ctx context.Context, system string, msgs []Message, tools []Tool) (*Response, error) {
+	return c.chat(ctx, system, msgs, tools, false)
+}
+
+// chat is ChatWithTools plus the option to switch thinking off.
+func (c *Client) chat(ctx context.Context, system string, msgs []Message, tools []Tool, noThinking bool) (*Response, error) {
 	req := wireRequest{Model: c.Model, Tools: tools}
+	if noThinking {
+		req.Thinking = &wireThinking{Type: "disabled"}
+	}
 	if system != "" {
 		req.Messages = append(req.Messages, wireMessage{Role: "system", Content: system})
 	}
@@ -240,9 +256,46 @@ const describeSystem = `你是表情包标注器。先看图上有没有明显�
 
 // DescribeImage returns a short Chinese label for a sticker.
 func (c *Client) DescribeImage(ctx context.Context, mime string, data []byte) (string, error) {
-	resp, err := c.Chat(ctx, describeSystem, []Message{{
+	resp, err := c.chat(ctx, describeSystem, []Message{{
 		Role: "user", Content: "给这个表情打个标签", Images: []Image{{MimeType: mime, Data: data}},
-	}})
+	}}, nil, true)
+	if err != nil {
+		return "", err
+	}
+	label := sanitizeLabel(resp.Content)
+	if label == "" {
+		return "", fmt.Errorf("describe: empty label")
+	}
+	return label, nil
+}
+
+const readImageSystem = `你是读图助手。用户会给你一张图和一句要求，照做并把结果直接输出，不要客套。
+如果是简谱：逐行读出音高与时值（1-7、- 表示延长），注明调号与拍号；看不清的地方写“不确定”，不要猜。
+如果是其他图片：把文字和关键内容读出来。`
+
+// ReadImageText asks the vision model to read an image with a custom prompt.
+func (c *Client) ReadImageText(ctx context.Context, mime string, data []byte, prompt string) (string, error) {
+	resp, err := c.chat(ctx, readImageSystem, []Message{{
+		Role: "user", Content: prompt, Images: []Image{{MimeType: mime, Data: data}},
+	}}, nil, true)
+	if err != nil {
+		return "", err
+	}
+	out := strings.TrimSpace(resp.Content)
+	if out == "" {
+		return "", fmt.Errorf("read image: empty result")
+	}
+	return out, nil
+}
+
+const describeAnimation = `这是一个动图按时间从左到右排列的关键帧。概括整个动图的动作或梗，不要只描述其中一帧。`
+
+// DescribeStickerSheet labels an animated sticker from its keyframe strip.
+func (c *Client) DescribeStickerSheet(ctx context.Context, data []byte) (string, error) {
+	resp, err := c.chat(ctx, describeSystem, []Message{{
+		Role: "user", Content: describeAnimation,
+		Images: []Image{{MimeType: "image/jpeg", Data: data}},
+	}}, nil, true)
 	if err != nil {
 		return "", err
 	}
@@ -285,9 +338,9 @@ func (c *Client) VerifyImage(ctx context.Context, mime string, data []byte, expe
 		return true, "", nil
 	}
 	prompt := fmt.Sprintf("这张图应该展示：%s\n请判断图片内容是否相符。", expect)
-	resp, err := c.Chat(ctx, verifySystem, []Message{{
+	resp, err := c.chat(ctx, verifySystem, []Message{{
 		Role: "user", Content: prompt, Images: []Image{{MimeType: mime, Data: data}},
-	}})
+	}}, nil, true)
 	if err != nil {
 		return false, "", err
 	}

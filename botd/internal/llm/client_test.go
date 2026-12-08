@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -193,5 +194,54 @@ func TestVerifyImage(t *testing.T) {
 		if match != tc.match || desc != tc.desc {
 			t.Errorf("reply %s => %v,%q", tc.reply, match, desc)
 		}
+	}
+}
+
+func TestDescribeStickerSheetAsksAboutTheWholeAnimation(t *testing.T) {
+	var gotPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req wireRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		parts := req.Messages[1].Content.([]any)
+		gotPrompt = parts[0].(map[string]any)["text"].(string)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"「反复横跳！」"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, APIKey: "key", Model: "m"})
+	label, err := c.DescribeStickerSheet(context.Background(), []byte("jpeg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if label != "反复横跳" {
+		t.Errorf("label = %q", label)
+	}
+	if !strings.Contains(gotPrompt, "关键帧") || !strings.Contains(gotPrompt, "不要只描述其中一帧") {
+		t.Errorf("prompt = %q", gotPrompt)
+	}
+}
+
+func TestReadImageTextSendsPromptAndImage(t *testing.T) {
+	var raw string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		raw = string(b)
+		w.Write([]byte(`{"choices":[{"message":{"content":"1 1 5 5 | 6 6 5 -"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	out, err := c.ReadImageText(context.Background(), "image/png", []byte("img"), "读出简谱")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "1 1 5 5") {
+		t.Errorf("out = %q", out)
+	}
+	if !strings.Contains(raw, "读出简谱") || !strings.Contains(raw, "data:image/png;base64,") {
+		t.Errorf("request missing prompt or image: %s", raw)
+	}
+	if !strings.Contains(raw, `"thinking":{"type":"disabled"}`) {
+		t.Errorf("read_image should disable thinking: %s", raw)
 	}
 }

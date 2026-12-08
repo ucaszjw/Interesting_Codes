@@ -10,8 +10,11 @@ import (
 	"log/slog"
 	"math/rand"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +29,7 @@ import (
 	"botd/internal/llm"
 	"botd/internal/media"
 	"botd/internal/qq"
+	"botd/internal/sing"
 	"botd/internal/stickers"
 )
 
@@ -87,6 +91,24 @@ type Config struct {
 		AutoLabel bool   `toml:"auto_label"`
 	} `toml:"stickers"`
 
+	Sing struct {
+		Enabled          bool   `toml:"enabled"`
+		Backend          string `toml:"backend"`
+		FFmpeg           string `toml:"ffmpeg"`
+		CacheDir         string `toml:"cache_dir"`
+		MaxSeconds       int    `toml:"max_seconds"`
+		CooldownSecs     int    `toml:"cooldown_seconds"`
+		SongFile         string `toml:"song_file"`
+		DiffSingerDir    string `toml:"diffsinger_dir"`
+		DiffSingerPython string `toml:"diffsinger_python"`
+		DiffSingerSteps  int    `toml:"diffsinger_steps"`
+	} `toml:"sing"`
+
+	Health struct {
+		Disabled        bool `toml:"disabled"`
+		IntervalSeconds int  `toml:"interval_seconds"`
+	} `toml:"health"`
+
 	Cron []CronJob `toml:"cron"`
 }
 
@@ -101,9 +123,28 @@ type CronJob struct {
 	Persona string `toml:"persona"`
 }
 
+// botsHinter is implemented by transports that learn other bots' commands.
+type botsHinter interface {
+	BotsHint() string
+}
+
+// songSinger renders a named song to audio bytes.
+type songSinger interface {
+	Songs() []string
+	Render(ctx context.Context, name string) ([]byte, error)
+}
+
+// healthMonitor is implemented by transports that can report whether the
+// underlying account is still online and can drop a stale socket.
+type healthMonitor interface {
+	CheckHealth() (bool, error)
+	ForceReconnect()
+}
+
 type bot struct {
 	cfg        Config
 	prompts    *chat.Prompts
+	promptsMu  sync.RWMutex
 	store      *chat.Store
 	client     *llm.Client
 	compressor *chat.Compressor
@@ -117,6 +158,18 @@ type bot struct {
 	// "the last photo" without the model having to supply a URL.
 	imgMu        sync.Mutex
 	recentImages map[string][]cachedImage
+
+	// /sing: one render at a time, with a per-session cooldown.
+	singer       songSinger
+	singFallback songSinger
+	songFile     string
+	singMu       sync.Mutex
+	singBusy     bool
+	singLast     map[string]time.Time
+
+	// Health notifications: dedupe by key so a kick does not spam the desktop.
+	notifyMu   sync.Mutex
+	lastNotify map[string]time.Time
 }
 
 type cachedImage struct {
@@ -146,6 +199,11 @@ var toolDefs = []llm.Tool{
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"网页地址"}},"required":["url"]}`),
 	}},
 	{Type: "function", Function: llm.ToolFunction{
+		Name:        "read_image",
+		Description: "读取一张网络图片里的文字或简谱（下载后交给视觉模型）。搜到简谱图片时用它把音符读成文本，再转成 add_song 的参数；读不清就让用户补谱，不要猜。",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"图片 http(s) 直链"},"hint":{"type":"string","description":"可选：重点想让它读什么，例如「读出简谱的音高和时值」"}},"required":["url"]}`),
+	}},
+	{Type: "function", Function: llm.ToolFunction{
 		Name:        "send_image",
 		Description: "把一张网络图片发送到当前聊天。发送前会用视觉模型核对 expect 与图片内容，不符就不发；受防盗链保护的站点可传 referer。",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
@@ -158,6 +216,21 @@ var toolDefs = []llm.Tool{
 		Name:        "send_sticker",
 		Description: "从群友表情包库里发一张表情。可选 query 按表情标签（如「呲牙」）筛选，不传则随机。",
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"可选：表情标签关键词"}}}`),
+	}},
+	{Type: "function", Function: llm.ToolFunction{
+		Name: "add_song",
+		Description: "把一首歌加进 /sing 曲库（仅管理员）。只在用户明确要求加歌、且旋律有可靠来源时调用：" +
+			"用户给了简谱/MIDI，或你用 web_search 查到了可核对的简谱。查不到或拿不准就不要编，直接说不会。" +
+			"每个音对应一个歌词字；一个字拖多个音（拖腔）时，后续音也各写一个音符、lyric 写 \"-\" 表示延续上一个字。",
+		Parameters: json.RawMessage(`{"type":"object","properties":{
+          "name":{"type":"string","description":"歌名"},
+          "bpm":{"type":"number","description":"速度，常用 80~140"},
+          "notes":{"type":"array","description":"按时间顺序的音符，每个元素一个音节","items":{"type":"object","properties":{
+            "midi":{"type":"integer","description":"MIDI 音高：60=C4、62=D4、64=E4、65=F4、67=G4、69=A4、72=C5"},
+            "beats":{"type":"number","description":"时值（拍），常用 0.5、1、2"},
+            "lyric":{"type":"string","description":"这个音唱的汉字；拖腔的后续音写 -"}
+          },"required":["midi","beats","lyric"]}}
+        },"required":["name","bpm","notes"]}`),
 	}},
 	{Type: "function", Function: llm.ToolFunction{
 		Name: "edit_image",
@@ -240,6 +313,71 @@ func main() {
 		}
 		b.tts = media.NewTTS(key, base, cfg.TTS.Voice)
 	}
+	if cfg.Sing.Enabled && b.tts != nil {
+		ffmpeg := strings.TrimSpace(cfg.Sing.FFmpeg)
+		if ffmpeg == "" {
+			ffmpeg, _ = exec.LookPath("ffmpeg")
+		}
+		if ffmpeg == "" {
+			slog.Warn("sing: ffmpeg not found, /sing disabled")
+		} else {
+			dir := strings.TrimSpace(cfg.Sing.CacheDir)
+			if dir == "" {
+				dir = filepath.Join("data", "songs")
+			}
+			maxSeconds := float64(cfg.Sing.MaxSeconds)
+			if maxSeconds <= 0 {
+				maxSeconds = 30
+			}
+			songFile := strings.TrimSpace(cfg.Sing.SongFile)
+			if songFile == "" {
+				songFile = filepath.Join("data", "songs", "songs.json")
+			}
+			if abs, aerr := filepath.Abs(songFile); aerr == nil {
+				songFile = abs
+			}
+			b.songFile = songFile
+			if err := sing.InitCatalog(songFile); err != nil {
+				slog.Warn("sing: song file not loaded", "file", songFile, "error", err)
+			}
+			ttsSinger := &sing.Renderer{
+				TTS: b.tts, FFmpeg: ffmpeg, Dir: dir,
+				Voice: cfg.TTS.Voice, MaxSeconds: maxSeconds,
+			}
+			b.singer = ttsSinger
+			b.singLast = map[string]time.Time{}
+			if strings.EqualFold(strings.TrimSpace(cfg.Sing.Backend), "diffsinger") {
+				base := strings.TrimSpace(cfg.Sing.DiffSingerDir)
+				if base == "" {
+					base = filepath.Join("data", "diffsinger", "onnx-infer")
+				}
+				if abs, err := filepath.Abs(base); err == nil {
+					base = abs
+				}
+				py := strings.TrimSpace(cfg.Sing.DiffSingerPython)
+				if py == "" {
+					py = filepath.Join("data", "diffsinger", "venv", "bin", "python")
+				}
+				if abs, err := filepath.Abs(py); err == nil {
+					py = abs
+				}
+				exe, _ := os.Executable()
+				script := filepath.Join(filepath.Dir(exe), "internal", "sing", "diffsinger_worker.py")
+				if _, err := os.Stat(py); err != nil {
+					slog.Warn("sing: diffsinger python not found, falling back to tts", "path", py)
+				} else {
+					b.singer = &sing.DiffSinger{
+						Python: py, Script: script, WorkDir: base,
+						FFmpeg: ffmpeg, Dir: dir, Steps: cfg.Sing.DiffSingerSteps,
+					}
+					b.singFallback = ttsSinger
+					slog.Info("sing ready", "backend", "diffsinger", "dir", base, "cache", dir)
+				}
+			} else {
+				slog.Info("sing ready", "backend", "tts", "ffmpeg", ffmpeg, "cache", dir)
+			}
+		}
+	}
 	if cfg.Stickers.Enabled {
 		dir := cfg.Stickers.Dir
 		if dir == "" {
@@ -300,9 +438,21 @@ func main() {
 		slog.Error("qq platform", "error", err)
 		os.Exit(1)
 	}
-	if err := platform.Start(b.handle); err != nil {
-		slog.Error("start", "error", err)
-		os.Exit(1)
+	// NapCat refuses the websocket while QQ is logged out, so a fresh start
+	// right after a kick would otherwise exit and depend on the supervisor to
+	// retry. Wait for the login instead.
+	for attempt := 1; ; attempt++ {
+		err := platform.Start(b.handle)
+		if err == nil {
+			break
+		}
+		slog.Warn("start: qq not ready, retrying", "attempt", attempt, "error", err)
+		time.Sleep(10 * time.Second)
+	}
+	// A kicked QQ session leaves the websocket open and silent; poll the
+	// transport so the bot notices instead of waiting for a failed send.
+	if !cfg.Health.Disabled {
+		go b.watchHealth(platform)
 	}
 	scheduler := b.startCron(platform, cfg.Cron)
 	slog.Info("botd is running", "project", cfg.Chat.Persona, "tts", cfg.TTS.Enabled, "cron_jobs", len(cfg.Cron))
@@ -317,6 +467,76 @@ func main() {
 		scheduler.Stop()
 	}
 	_ = platform.Stop()
+}
+
+// watchHealth polls the transport for account liveness. NapCat keeps the
+// websocket open after QQ kicks the session, so without this the bot looks
+// alive while no event arrives and the first symptom is a send failing hours
+// later. On a dead socket it forces a reconnect; on "QQ offline" it only
+// notifies, because reconnecting while logged out cannot help.
+func (b *bot) watchHealth(p core.Platform) {
+	hm, ok := p.(healthMonitor)
+	if !ok {
+		return
+	}
+	interval := 60 * time.Second
+	if s := b.cfg.Health.IntervalSeconds; s > 0 {
+		interval = time.Duration(s) * time.Second
+	}
+	failures := 0
+	offline := false
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		online, err := hm.CheckHealth()
+		switch {
+		case err != nil:
+			failures++
+			if failures == 2 {
+				b.notify("health-dead", "botd: 连不上 NapCat", err.Error())
+				hm.ForceReconnect()
+			}
+			continue
+		case !online:
+			failures = 0
+			if !offline {
+				offline = true
+				b.notify("health-offline", "botd: QQ 掉线了", "QQ 不在线，需要重新登录 NapCat WebUi。")
+			}
+			continue
+		}
+		failures = 0
+		if offline {
+			offline = false
+			b.notify("health-back", "botd: QQ 恢复了", "QQ 重新在线，bot 正在重连。")
+			hm.ForceReconnect()
+		}
+	}
+}
+
+// notify shows a desktop notification (macOS) and logs it. Repeated calls with
+// the same key are suppressed for ten minutes.
+func (b *bot) notify(key, title, message string) {
+	const cooldown = 10 * time.Minute
+	b.notifyMu.Lock()
+	if b.lastNotify == nil {
+		b.lastNotify = map[string]time.Time{}
+	}
+	if t, ok := b.lastNotify[key]; ok && time.Since(t) < cooldown {
+		b.notifyMu.Unlock()
+		return
+	}
+	b.lastNotify[key] = time.Now()
+	b.notifyMu.Unlock()
+
+	slog.Warn("botd: notification", "title", title, "message", message)
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	script := fmt.Sprintf("display notification %q with title %q", message, title)
+	if err := exec.Command("osascript", "-e", script).Run(); err != nil {
+		slog.Warn("botd: notification failed", "error", err)
+	}
 }
 
 // handle is called for every message the transport accepted (allowlist, scope
@@ -337,10 +557,15 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 		}
 	}
 	// Facts belong to the chat, not to one thread, so they survive /new.
-	if facts := b.store.LoadFacts(msg.SessionKey); len(facts) > 0 {
+	// The file is authoritative even when empty: otherwise a /forget of the
+	// last fact would be undone by the copy embedded in the session snapshot.
+	if facts, ok := b.store.LoadFacts(msg.SessionKey); ok {
 		sess.Facts = facts
+	} else if len(sess.Facts) > 0 {
+		// Old snapshots kept facts inline; migrate once.
+		_ = b.store.SaveFacts(msg.SessionKey, sess.Facts)
 	}
-	// /dict and /dark change the rules; continuing in the old conversation made
+	// /mode changes the rules; continuing in the old conversation made
 	// the model apply them to stale context, so start a fresh thread.
 	if rs, ok := p.(core.ModeResetter); ok && rs.ConsumeModeReset(msg.SessionKey) {
 		ns, err := b.store.NewSession(msg.SessionKey, "")
@@ -380,9 +605,36 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 		if b.handleCommand(ctx, p, msg, sess, cmd) {
 			return
 		}
+		// A command may hand the turn back to the model with a rewritten
+		// request (e.g. /sing <unknown> → find the score and add it).
+		text = strings.TrimSpace(msg.Content)
 	}
 
-	system := b.prompts.System(groupKey(msg.SessionKey), sess.Persona)
+	var state core.ChatState
+	if csp, ok := p.(core.ChatStateProvider); ok {
+		state = csp.ChatState(msg.SessionKey)
+	}
+	var modes []string
+	if state.Dictator {
+		modes = append(modes, "dictator")
+	}
+	if state.Dark {
+		modes = append(modes, "dark")
+	}
+	mood := ""
+	if state.Dictator {
+		// Dictator mode judges requests by the group's recent atmosphere:
+		// praise lifts the mood, insults sour it.
+		mood = "一般"
+		if gid, ok := groupIDOf(msg.SessionKey); ok && b.mood != nil {
+			mood = b.mood.Current(gid)
+		}
+	}
+	stateNow := time.Now()
+	// The system prompt stays byte-identical for the whole session; only the
+	// volatile state rides with the current user message. That keeps the
+	// system + history prefix cacheable across turns.
+	system := b.promptsSnapshot().System(groupKey(msg.SessionKey), sess.Persona, modes)
 
 	var turns []llm.Message
 	if mem := sess.MemoryPrompt(); mem != "" {
@@ -391,31 +643,18 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 	for _, m := range sess.Messages {
 		content := m.Content
 		if m.Role == "user" {
-			content = fmt.Sprintf("%s(%s): %s", m.Name, m.UserID, content)
-			if m.Images > 0 {
-				content += " [图片]"
-			}
+			content = renderUserLine(m.Name, m.UserID, content, m.Images)
 		}
 		turns = append(turns, llm.Message{Role: m.Role, Content: content})
 	}
 
-	current := fmt.Sprintf("%s(%s): %s", msg.UserName, msg.UserID, text)
-	// The transport knows whether the bot is owner/admin in this group; surface
-	// it the same way the prompt expects ([群管:群主] at the message start).
-	if rh, ok := p.(interface{ RoleHint(string) string }); ok {
-		if hint := rh.RoleHint(msg.SessionKey); hint != "" {
-			if hint == "[群管:独裁]" {
-				// Dictator mode judges requests by the group's recent atmosphere:
-				// praise lifts the mood, insults sour it.
-				mood := "一般"
-				if gid, ok := groupIDOf(msg.SessionKey); ok && b.mood != nil {
-					mood = b.mood.Current(gid)
-				}
-				hint += " [心情:" + mood + "]"
-			}
-			current = hint + " " + current
+	current := stateLine(msg.SessionKey, state, mood, stateNow)
+	if bh, ok := p.(botsHinter); ok && isGroupSession(msg.SessionKey) {
+		if hint := bh.BotsHint(); hint != "" {
+			current += " " + hint
 		}
 	}
+	current += " " + renderUserLine(msg.UserName, msg.UserID, text, len(msg.Images))
 	var images []llm.Image
 	for _, img := range msg.Images {
 		images = append(images, llm.Image{MimeType: img.MimeType, Data: img.Data})
@@ -423,7 +662,7 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 	turns = append(turns, llm.Message{Role: "user", Content: current, Images: images})
 
 	turnStart := time.Now()
-	reply, usage, err := b.generate(ctx, system, turns, p, msg.ReplyCtx, msg.SessionKey)
+	reply, usage, err := b.generate(ctx, system, turns, p, msg.ReplyCtx, msg.SessionKey, msg.UserID)
 	if err != nil {
 		slog.Error("chat", "error", err, "session", msg.SessionKey)
 		_ = p.Reply(ctx, msg.ReplyCtx, "刚才走神了，再说一遍？")
@@ -445,14 +684,20 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 		return
 	}
 
-	if !b.sendReply(ctx, p, msg, reply) {
+	// A game turn is a command exchange with another bot: strip any analysis in
+	// front of the command, then make sure the peer is addressed even when the
+	// model forgets the marker on a later guess.
+	reply = gameCommandOnly(p, msg.SessionKey, reply)
+	reply = ensureGameMention(p, msg.SessionKey, reply)
+
+	if !b.sendReply(ctx, p, msg, sess, reply) {
 		slog.Error("send failed", "session", msg.SessionKey)
 	}
 
 	now := time.Now()
 	sess.Messages = append(sess.Messages,
 		chat.Msg{Role: "user", Name: msg.UserName, UserID: msg.UserID, Content: text, Images: len(msg.Images), At: now},
-		chat.Msg{Role: "assistant", Content: reply, At: now},
+		chat.Msg{Role: "assistant", Content: stripControlMarkers(reply), At: now},
 	)
 	sess.LastPromptTokens = usage.InputTokens
 	if b.compressor != nil {
@@ -468,7 +713,7 @@ func (b *bot) handle(p core.Platform, msg *core.Message) {
 }
 
 // generate runs the tool-calling loop until the model produces plain text.
-func (b *bot) generate(ctx context.Context, system string, turns []llm.Message, p core.Platform, replyCtx any, sessionKey string) (string, llm.Usage, error) {
+func (b *bot) generate(ctx context.Context, system string, turns []llm.Message, p core.Platform, replyCtx any, sessionKey, senderID string) (string, llm.Usage, error) {
 	const maxRounds = 8
 	var usage llm.Usage
 	sentAttachment := false
@@ -483,7 +728,7 @@ func (b *bot) generate(ctx context.Context, system string, turns []llm.Message, 
 		}
 		turns = append(turns, llm.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
 		for _, tc := range resp.ToolCalls {
-			out := b.runTool(ctx, tc, p, replyCtx, sessionKey)
+			out := b.runTool(ctx, tc, p, replyCtx, sessionKey, senderID)
 			if strings.HasPrefix(out, "图片已发送") || strings.HasPrefix(out, "已发送表情") {
 				sentAttachment = true
 			}
@@ -501,7 +746,7 @@ func (b *bot) generate(ctx context.Context, system string, turns []llm.Message, 
 	return "", usage, fmt.Errorf("tool loop exceeded %d rounds", maxRounds)
 }
 
-func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, replyCtx any, sessionKey string) string {
+func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, replyCtx any, sessionKey, senderID string) string {
 	switch tc.Name {
 	case "web_search":
 		var args struct {
@@ -581,6 +826,37 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			fmt.Fprintf(&sb, "%d. %s\n", i+1, u)
 		}
 		return "图片直链：\n" + strings.TrimSpace(sb.String())
+	case "read_image":
+		var args struct {
+			URL  string `json:"url"`
+			Hint string `json:"hint"`
+		}
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || strings.TrimSpace(args.URL) == "" {
+			return "缺少 url"
+		}
+		mime, data, err := b.images.Fetch(ctx, args.URL, "")
+		if err != nil {
+			return "读图失败：" + err.Error()
+		}
+		// Long sheet-music strips make the vision call slow; shrink first.
+		if w, h, ok := media.ImageSize(data); ok && (w > 1600 || h > 1600) {
+			if small, terr := media.ThumbnailJPEG(ctx, data, 1600); terr == nil {
+				data, mime = small, "image/jpeg"
+			}
+		}
+		prompt := "如果这是简谱，逐行读出音高与时值（用 1-7 和 -），并注明调号和拍号；读不清的地方标“不确定”，不要猜。如果是其他图片，把里面的文字和关键内容读出来。"
+		if h := strings.TrimSpace(args.Hint); h != "" {
+			prompt = h
+		}
+		vctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+		defer cancel()
+		out, err := b.client.ReadImageText(vctx, mime, data, prompt)
+		if err != nil {
+			slog.Warn("read_image failed", "url", args.URL, "error", err)
+			return "读图超时或失败：换一张更清楚的图，或让用户直接发文字简谱。"
+		}
+		return truncateRunes(out, 4000)
+
 	case "send_image":
 		var args struct {
 			URL     string `json:"url"`
@@ -646,6 +922,42 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		}
 		slog.Info("sticker sent", "label", entry.Label, "count", b.stickers.Count())
 		return "已发送表情 " + label
+	case "add_song":
+		if !b.isAdmin(senderID) {
+			return "只有管理员能加歌"
+		}
+		if strings.TrimSpace(b.songFile) == "" {
+			return "曲库文件没配置（config.toml [sing] song_file）"
+		}
+		var args struct {
+			Name  string  `json:"name"`
+			BPM   float64 `json:"bpm"`
+			Notes []struct {
+				MIDI  float64 `json:"midi"`
+				Beats float64 `json:"beats"`
+				Lyric string  `json:"lyric"`
+			} `json:"notes"`
+		}
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
+			return "参数错误：" + err.Error()
+		}
+		song := sing.Song{Name: strings.TrimSpace(args.Name), BPM: args.BPM}
+		for _, n := range args.Notes {
+			song.Notes = append(song.Notes, sing.Note{
+				MIDI:  int(n.MIDI + 0.5),
+				Beats: n.Beats,
+				Lyric: strings.TrimSpace(n.Lyric),
+			})
+		}
+		if err := sing.AddSong(b.songFile, song); err != nil {
+			return "加歌失败：" + err.Error()
+		}
+		var seconds float64
+		for _, n := range song.Notes {
+			seconds += n.Beats * 60 / song.BPM
+		}
+		slog.Info("song added", "name", song.Name, "notes", len(song.Notes), "seconds", seconds)
+		return fmt.Sprintf("加好了：《%s》，%d 个音，约 %.1f 秒。现在可以 /sing %s 试", song.Name, len(song.Notes), seconds, song.Name)
 	case "edit_image":
 		var args struct {
 			Source  string    `json:"source"`
@@ -776,8 +1088,8 @@ func (b *bot) recentImage(sessionKey string, n int) (cachedImage, bool) {
 }
 
 // sendReply prefers voice when eligible, falling back to text.
-func (b *bot) sendReply(ctx context.Context, p core.Platform, msg *core.Message, reply string) bool {
-	if b.shouldVoice(msg, reply) {
+func (b *bot) sendReply(ctx context.Context, p core.Platform, msg *core.Message, sess *chat.Session, reply string) bool {
+	if !sess.VoiceOff && b.shouldVoice(p, msg, reply) {
 		audio, format, err := b.tts.Synthesize(ctx, reply)
 		if err == nil {
 			if as, ok := p.(core.AudioSender); ok {
@@ -839,11 +1151,7 @@ func (b *bot) backfillStickerLabels() {
 func (b *bot) autoLabelSticker(id string, img core.ImageAttachment) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	mime, data := img.MimeType, img.Data
-	if thumb, err := media.ThumbnailJPEG(ctx, data, 512); err == nil {
-		mime, data = "image/jpeg", thumb
-	}
-	label, err := b.client.DescribeImage(ctx, mime, data)
+	label, err := b.describeSticker(ctx, img)
 	if err != nil {
 		slog.Warn("sticker label failed", "error", err)
 		return
@@ -851,6 +1159,25 @@ func (b *bot) autoLabelSticker(id string, img core.ImageAttachment) {
 	if b.stickers.SetLabel(id, label) {
 		slog.Info("sticker labeled", "id", id, "label", label)
 	}
+}
+
+// describeSticker labels one sticker. Animated GIFs go out as a keyframe strip
+// so the model sees the motion instead of only frame 1; everything else keeps
+// the plain 512px thumbnail path.
+func (b *bot) describeSticker(ctx context.Context, img core.ImageAttachment) (string, error) {
+	if strings.HasPrefix(img.MimeType, "image/gif") {
+		sheet, animated, err := media.StickerKeyframes(img.Data, 4)
+		if err != nil {
+			slog.Warn("sticker keyframes failed", "error", err)
+		} else if animated {
+			return b.client.DescribeStickerSheet(ctx, sheet)
+		}
+	}
+	mime, data := img.MimeType, img.Data
+	if thumb, err := media.ThumbnailJPEG(ctx, data, 512); err == nil {
+		mime, data = "image/jpeg", thumb
+	}
+	return b.client.DescribeImage(ctx, mime, data)
 }
 
 // needsAutoLabel reports whether the QQ summary is too generic to search by.
@@ -862,7 +1189,7 @@ func needsAutoLabel(label string) bool {
 	return false
 }
 
-func (b *bot) shouldVoice(msg *core.Message, reply string) bool {
+func (b *bot) shouldVoice(p core.Platform, msg *core.Message, reply string) bool {
 	if b.tts == nil || !b.cfg.TTS.Enabled || !isGroupSession(msg.SessionKey) {
 		return false
 	}
@@ -870,29 +1197,284 @@ func (b *bot) shouldVoice(msg *core.Message, reply string) bool {
 	if qq.HasActionMarkers(reply) {
 		return false
 	}
+	// A game turn is a command for another bot: speech cannot carry the command
+	// and drops the mention, so the whole game stays textual.
+	if gp, ok := p.(core.GamePeerProvider); ok {
+		if _, active := gp.GamePeer(msg.SessionKey); active {
+			return false
+		}
+	}
 	if b.cfg.TTS.MaxChars > 0 && len([]rune(reply)) > b.cfg.TTS.MaxChars {
 		return false
 	}
 	if msg.FromVoice {
 		return true
 	}
-	p := b.cfg.TTS.Probability
-	if p <= 0 {
+	prob := b.cfg.TTS.Probability
+	if prob <= 0 {
 		return false
 	}
-	if p >= 100 {
+	if prob >= 100 {
 		return true
 	}
-	return rand.Intn(100) < p
+	return rand.Intn(100) < prob
 }
 
 // handleCommand returns true when the message was a command and was answered.
+// helpEntry is one row of /help: the overview uses usage+desc, /help <cmd>
+// prints the longer detail. admin/group entries are hidden when they do not
+// apply to the caller.
+type helpEntry struct {
+	section string
+	usage   string
+	desc    string
+	detail  string
+	aliases []string
+	admin   bool
+	group   bool
+}
+
+var helpEntries = []helpEntry{
+	// 会话
+	{section: "会话", usage: "/new", desc: "开一个新会话",
+		detail: "用法：/new\n旧会话不删，还能用 /list 找回；人设和长期记忆会带过去。"},
+	{section: "会话", usage: "/reset", desc: "清空当前会话的聊天记录",
+		detail: "用法：/reset\n只清消息，人设和长期记忆保留，会话 ID 不变。"},
+	{section: "会话", usage: "/list", desc: "列出所有会话", aliases: []string{"sessions"},
+		detail: "用法：/list（也可以 /sessions）\n显示序号、ID、名字、消息条数和更新时间，▶ 是当前会话。"},
+	{section: "会话", usage: "/switch <序号|ID|名字>", desc: "切换到另一个会话",
+		detail: "用法：/switch 2、/switch s3 或 /switch 猜词局\n参数就是 /list 里的序号、会话 ID 或名字。"},
+	{section: "会话", usage: "/name <新名字>", desc: "给当前会话改名", aliases: []string{"rename"},
+		detail: "用法：/name 猜词局\n只改显示名，不影响会话 ID 和历史。"},
+	{section: "会话", usage: "/abs", desc: "查看本群对话摘要", group: true,
+		detail: "用法：/abs\n显示最近一次自动压缩生成的群聊摘要；消息超过 history_max_tokens 才会自动压缩，也可以用 /compress 立刻压一次。"},
+	{section: "会话", usage: "/status", desc: "看当前会话和运行状态",
+		detail: "用法：/status\n显示：会话、人设、消息条数、上次 prompt tokens、长期记忆、摘要、语音开关、模式、群身份、已运行时长。"},
+
+	// 人设与提示词
+	{section: "人设／提示词", usage: "/persona [名字]", desc: "查看或切换人设",
+		detail: "用法：/persona 列出全部；/persona 猫娘 切换。\n切换会开新会话（旧人设的语气会串进来），长期记忆保留。别名：gf/girlfriend = 女朋友。"},
+	{section: "人设／提示词", usage: "/reload", desc: "重读 prompts 目录（管理员）", admin: true,
+		detail: "用法：/reload\n改完 core.md、groups、modes、personas 直接生效，不用重启；会话和对局状态不动。"},
+
+	// 记忆
+	{section: "记忆", usage: "/facts", desc: "查看长期记忆",
+		detail: "用法：/facts\n长期记忆跨会话保留，最多 30 条。"},
+	{section: "记忆", usage: "/remember <内容>", desc: "写一条长期记忆（管理员）", admin: true,
+		detail: "用法：/remember 张氏喜欢简洁回答\n写满 30 条会挤掉最旧的一条。"},
+	{section: "记忆", usage: "/forget <序号|内容>", desc: "删一条长期记忆（管理员）", admin: true,
+		detail: "用法：/forget 2 按 /facts 的序号删；/forget 爹 删第一条包含「爹」的记忆。删不存在的会回「没找到这条记忆」。"},
+
+	// 其他
+	{section: "其他", usage: "/emo [关键词]", desc: "从表情库发一张表情",
+		detail: "用法：/emo 随机发；/emo 无语 按标签挑。\n表情库自动收集群里发的表情和动图（GIF 会按关键帧打标签）。"},
+	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
+		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
+	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n曲库里没有的名字，会让 bot 去找简谱并加歌（只有管理员能加）。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
+	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
+		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
+	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",
+		detail: "用法：/help 看全部；/help mute 看某一条的用法、权限和示例。"},
+
+	// 群聊
+	{section: "群聊", usage: "/scope all|group|private", desc: "限定生效范围（管理员）", admin: true, group: true,
+		detail: "用法：/scope 看当前；/scope group 只回群聊；/scope private 只回私聊；/scope all 都回。"},
+	{section: "群聊", usage: "/mode normal|dict|dark", desc: "切换行为模式（管理员）", admin: true, group: true,
+		detail: "用法：/mode 看当前；/mode dict 独裁；/mode dark 黑暗（不说脏话就禁言）。\n切模式会给所有受管群排一次新会话。"},
+	{section: "群聊", usage: "/game [end]", desc: "查看或结束与其他 bot 的对局（管理员）", admin: true, group: true,
+		detail: "用法：/game 看对手和剩余时间；/game end 手动结束。\n对局靠回复里 @ 对方，或 [game:start:QQ] 开局。"},
+	{section: "群聊", usage: "/bots", desc: "看学到的其他机器人命令（管理员）", admin: true, group: true,
+		detail: "用法：/bots\n显示自动学到的别的 bot 会什么命令：谁被 @ 之后用了哪条斜杠命令。每个 bot 的命令都去重保留，越新的排越前；结果存盘、重启不丢，也会随当前消息一并给模型参考。"},
+
+	// 管理
+	{section: "管理", usage: "/mute <QQ> [分钟]", desc: "禁言群成员（管理员）", admin: true, group: true,
+		detail: "用法：/mute 3432346905 5\n只在开了管理的群生效；默认 10 分钟，最多 10 分钟；动不了群主和管理员。"},
+	{section: "管理", usage: "/unmute <QQ>", desc: "解除禁言（管理员）", admin: true, group: true,
+		detail: "用法：/unmute 3432346905\n同样只在开了管理的群生效。"},
+}
+
+func helpOverview(admin, group bool) string {
+	var sb strings.Builder
+	sb.WriteString("命令用法（/help <命令> 看细节）：\n")
+	section := ""
+	for _, e := range helpEntries {
+		if e.admin && !admin || e.group && !group {
+			continue
+		}
+		if e.section != section {
+			section = e.section
+			sb.WriteString("\n【" + section + "】\n")
+		}
+		fmt.Fprintf(&sb, "%s — %s\n", e.usage, e.desc)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func helpDetail(arg string, admin, group bool) (string, bool) {
+	name := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(arg), "/")))
+	for _, e := range helpEntries {
+		if e.admin && !admin || e.group && !group {
+			continue
+		}
+		cmdName := strings.TrimPrefix(strings.Fields(e.usage)[0], "/")
+		match := name == cmdName
+		for _, a := range e.aliases {
+			if name == a {
+				match = true
+			}
+		}
+		if match {
+			return e.usage + "\n" + e.detail, true
+		}
+	}
+	return "", false
+}
+
+// handleSing renders a built-in song in the background and sends it as a
+// QQ voice message. Rendering takes tens of seconds, so the command acks first.
+func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message) bool {
+	if !b.isAdmin(msg.UserID) {
+		_ = p.Reply(ctx, msg.ReplyCtx, "点歌只有管理员能用，想听歌去找管理员。")
+		return true
+	}
+	if b.singer == nil {
+		_ = p.Reply(ctx, msg.ReplyCtx, "唱歌没开：tts.enabled 要是 true，机器上还得有 ffmpeg。")
+		return true
+	}
+	if err := sing.ReloadCatalog(); err != nil {
+		slog.Warn("sing: song file reload failed", "error", err)
+	}
+	names := b.singer.Songs()
+	arg := strings.TrimSpace(strings.TrimPrefix(msg.Content, "/sing"))
+	if arg == "" {
+		_ = p.Reply(ctx, msg.ReplyCtx, "点歌：/sing <序号或歌名>\n"+b.songListText())
+		return true
+	}
+	if n, err := strconv.Atoi(arg); err == nil {
+		if n < 1 || n > len(names) {
+			_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("序号只有 1~%d，发 /sing 看曲库", len(names)))
+			return true
+		}
+		arg = names[n-1]
+	}
+	song, ok := sing.Find(arg)
+	if !ok {
+		_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("曲库里没有《%s》，我去找谱子，找到就加进曲库；找不到会直说。", arg))
+		msg.Content = fmt.Sprintf("我想点《%s》，但曲库里没有。帮我找这首歌的简谱加进去："+
+			"先 image_search「%s 简谱 歌词」找简谱图片，挑干净的歌词简谱，用 read_image 读成音符；"+
+			"六线谱、吉他谱、古筝谱、钢琴双手谱一律不读（伴奏/和弦混在一起，读出来是错的）；"+
+			"找不到图或图读不清，再用 web_search「%s 简谱」找能核对音高的文字谱。"+
+			"确认旋律后调用 add_song。找不到可靠谱子就直说找不到，不要编。", arg, arg, arg)
+		return false
+	}
+
+	cooldown := time.Duration(b.cfg.Sing.CooldownSecs) * time.Second
+	if cooldown <= 0 {
+		cooldown = 60 * time.Second
+	}
+	b.singMu.Lock()
+	if b.singBusy {
+		b.singMu.Unlock()
+		_ = p.Reply(ctx, msg.ReplyCtx, "上一首还在录，等它唱完")
+		return true
+	}
+	if last, seen := b.singLast[msg.SessionKey]; seen {
+		if wait := cooldown - time.Since(last); wait > 0 {
+			b.singMu.Unlock()
+			_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("刚唱过，%d 秒后再点", int(wait.Seconds())+1))
+			return true
+		}
+	}
+	b.singBusy = true
+	if b.singLast == nil {
+		b.singLast = map[string]time.Time{}
+	}
+	b.singMu.Unlock()
+
+	replyCtx := msg.ReplyCtx
+	sessionKey := msg.SessionKey
+	_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("在录《%s》了，等几十秒 🐋", song.Name))
+	go func() {
+		defer func() {
+			b.singMu.Lock()
+			b.singBusy = false
+			b.singMu.Unlock()
+		}()
+		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		audio, err := b.singer.Render(bg, song.Name)
+		fellBack := false
+		if err != nil && b.singFallback != nil {
+			slog.Warn("sing: diffsinger failed, falling back", "song", song.Name, "error", err)
+			audio, err = b.singFallback.Render(bg, song.Name)
+			fellBack = err == nil
+		}
+		if err != nil {
+			slog.Warn("sing: render failed", "song", song.Name, "error", err)
+			_ = p.Reply(context.Background(), replyCtx, "唱劈了："+err.Error())
+			return
+		}
+		if fellBack {
+			_ = p.Reply(context.Background(), replyCtx, "B 后端没起来，先用念唱版顶一下 🐋")
+		}
+		sender, ok := p.(core.AudioSender)
+		if !ok {
+			_ = p.Reply(context.Background(), replyCtx, "这个平台发不了语音")
+			return
+		}
+		if err := sender.SendAudio(context.Background(), replyCtx, audio, "mp3"); err != nil {
+			slog.Warn("sing: send failed", "error", err)
+			_ = p.Reply(context.Background(), replyCtx, "录好了但没发出去："+err.Error())
+			return
+		}
+		b.singMu.Lock()
+		b.singLast[sessionKey] = time.Now()
+		b.singMu.Unlock()
+	}()
+	return true
+}
+
+// songCacher is implemented by backends that can tell whether a song is
+// already rendered on disk.
+type songCacher interface {
+	Cached(name string) bool
+}
+
+func (b *bot) songListText() string {
+	names := b.singer.Songs()
+	cacher, hasCache := b.singer.(songCacher)
+	var sb strings.Builder
+	for i, name := range names {
+		fmt.Fprintf(&sb, "%d. %s", i+1, name)
+		if hasCache && cacher.Cached(name) {
+			sb.WriteString("（已生成）")
+		}
+		if i < len(names)-1 {
+			sb.WriteString("\n")
+		}
+	}
+	return sb.String()
+}
+
 func (b *bot) handleCommand(ctx context.Context, p core.Platform, msg *core.Message, sess *chat.Session, cmd string) bool {
 	fields := strings.Fields(cmd)
 	if len(fields) == 0 {
 		return false
 	}
 	switch fields[0] {
+	case "abs":
+		if !isGroupSession(msg.SessionKey) {
+			_ = p.Reply(ctx, msg.ReplyCtx, "摘要只在群聊里有，私聊没有群摘要。")
+			return true
+		}
+		summary := strings.TrimSpace(sess.Summary)
+		if summary == "" {
+			_ = p.Reply(ctx, msg.ReplyCtx, "本群还没有摘要——聊天超过上下文上限自动压缩时才会生成，也可以 /compress 立刻压一次。")
+			return true
+		}
+		_ = p.Reply(ctx, msg.ReplyCtx, "本群对话摘要：\n"+summary)
+		return true
 	case "new":
 		ns, err := b.store.NewSession(msg.SessionKey, "")
 		if err != nil {
@@ -909,6 +1491,173 @@ func (b *bot) handleCommand(ctx context.Context, p core.Platform, msg *core.Mess
 		b.store.Reset(sess)
 		_ = b.store.Save(sess)
 		_ = p.Reply(ctx, msg.ReplyCtx, "当前会话已清空 🐋")
+		return true
+	case "reload":
+		if !b.isAdmin(msg.UserID) {
+			_ = p.Reply(ctx, msg.ReplyCtx, "只有管理员能重载提示词")
+			return true
+		}
+		fresh, err := chat.LoadPrompts(b.cfg.Chat.PromptsDir)
+		if err != nil {
+			_ = p.Reply(ctx, msg.ReplyCtx, "重载失败："+err.Error())
+			return true
+		}
+		b.promptsMu.Lock()
+		b.prompts = fresh
+		b.promptsMu.Unlock()
+		slog.Info("prompts reloaded", "personas", len(fresh.Personas),
+			"groups", len(fresh.Groups), "modes", len(fresh.Modes))
+		_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf(
+			"提示词已重载：人设 %d、群设定 %d、模式 %d 🐋",
+			len(fresh.Personas), len(fresh.Groups), len(fresh.Modes)))
+		return true
+	case "help":
+		admin := b.isAdmin(msg.UserID)
+		group := isGroupSession(msg.SessionKey)
+		arg := strings.TrimSpace(strings.TrimPrefix(cmd, fields[0]))
+		if arg == "" {
+			_ = p.Reply(ctx, msg.ReplyCtx, helpOverview(admin, group))
+			return true
+		}
+		if detail, ok := helpDetail(arg, admin, group); ok {
+			_ = p.Reply(ctx, msg.ReplyCtx, detail)
+		} else {
+			_ = p.Reply(ctx, msg.ReplyCtx, "没有这条命令："+strings.TrimPrefix(arg, "/"))
+		}
+		return true
+	case "status":
+		label := "会话 " + sess.ID
+		if sess.Name != "" {
+			label += "「" + sess.Name + "」"
+		}
+		parts := []string{label, "人设 " + sess.Persona,
+			fmt.Sprintf("消息 %d 条", len(sess.Messages))}
+		if sess.LastPromptTokens > 0 {
+			parts = append(parts, fmt.Sprintf("上次 prompt %d tokens", sess.LastPromptTokens))
+		}
+		parts = append(parts, fmt.Sprintf("长期记忆 %d 条", len(sess.Facts)))
+		if sess.Summary != "" {
+			parts = append(parts, fmt.Sprintf("摘要 %d 字", len([]rune(sess.Summary))))
+		} else {
+			parts = append(parts, "摘要 无")
+		}
+		voice := "开"
+		if sess.VoiceOff {
+			voice = "关"
+		}
+		parts = append(parts, "语音 "+voice)
+		if csp, ok := p.(core.ChatStateProvider); ok {
+			st := csp.ChatState(msg.SessionKey)
+			mode := "正常"
+			if st.Dictator {
+				mode = "独裁"
+			} else if st.Dark {
+				mode = "黑暗"
+			}
+			parts = append(parts, "模式 "+mode)
+			role := map[string]string{"owner": "群主", "admin": "管理员", "member": "普通成员"}[st.Role]
+			if role != "" {
+				parts = append(parts, "身份 "+role)
+			}
+		}
+		parts = append(parts, "已运行 "+time.Since(core.StartTime).Round(time.Minute).String())
+		_ = p.Reply(ctx, msg.ReplyCtx, strings.Join(parts, "｜"))
+		return true
+	case "sing":
+		return b.handleSing(ctx, p, msg)
+	case "tts":
+		arg := ""
+		if len(fields) > 1 {
+			arg = strings.ToLower(fields[1])
+		}
+		switch arg {
+		case "":
+			state := "开"
+			if sess.VoiceOff {
+				state = "关"
+			}
+			_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf(
+				"语音：%s（概率 %d%%，超过 %d 字或带动作标记时发文字）",
+				state, b.cfg.TTS.Probability, b.cfg.TTS.MaxChars))
+		case "on":
+			if b.tts == nil || !b.cfg.TTS.Enabled {
+				_ = p.Reply(ctx, msg.ReplyCtx, "TTS 没在配置里开，先把 tts.enabled 打开")
+				return true
+			}
+			sess.VoiceOff = false
+			_ = b.store.Save(sess)
+			_ = p.Reply(ctx, msg.ReplyCtx, "语音开了 🐋")
+		case "off":
+			sess.VoiceOff = true
+			_ = b.store.Save(sess)
+			_ = p.Reply(ctx, msg.ReplyCtx, "语音关了，只发文字")
+		default:
+			_ = p.Reply(ctx, msg.ReplyCtx, "用法：/tts on 或 /tts off")
+		}
+		return true
+	case "compress", "compact":
+		if b.compressor == nil {
+			_ = p.Reply(ctx, msg.ReplyCtx, "没配压缩，history_max_tokens 是 0")
+			return true
+		}
+		before := len(sess.Messages)
+		changed, err := b.compressor.Force(ctx, sess)
+		if err != nil {
+			_ = p.Reply(ctx, msg.ReplyCtx, "压缩失败："+err.Error())
+			return true
+		}
+		if !changed {
+			_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf(
+				"只有 %d 条，保留最近 %d 条，没什么可压的", before, b.cfg.Chat.KeepRecentMessages))
+			return true
+		}
+		_ = b.store.Save(sess)
+		_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf(
+			"压好了：%d → %d 条，摘要 %d 字", before, len(sess.Messages), len([]rune(sess.Summary))))
+		return true
+	case "mute":
+		if !b.isAdmin(msg.UserID) {
+			_ = p.Reply(ctx, msg.ReplyCtx, "只有管理员能禁言")
+			return true
+		}
+		if len(fields) < 2 {
+			_ = p.Reply(ctx, msg.ReplyCtx, "用法：/mute <QQ号> [分钟]")
+			return true
+		}
+		minutes := 0
+		if len(fields) > 2 {
+			minutes, _ = strconv.Atoi(fields[2])
+		}
+		mod, ok := p.(core.Moderator)
+		if !ok {
+			_ = p.Reply(ctx, msg.ReplyCtx, "这个平台不能直接禁言")
+			return true
+		}
+		if err := mod.Mute(ctx, msg.ReplyCtx, fields[1], minutes); err != nil {
+			_ = p.Reply(ctx, msg.ReplyCtx, "禁言失败："+err.Error())
+			return true
+		}
+		_ = p.Reply(ctx, msg.ReplyCtx, "已禁言 "+fields[1])
+		return true
+	case "unmute":
+		if !b.isAdmin(msg.UserID) {
+			_ = p.Reply(ctx, msg.ReplyCtx, "只有管理员能解禁")
+			return true
+		}
+		if len(fields) < 2 {
+			_ = p.Reply(ctx, msg.ReplyCtx, "用法：/unmute <QQ号>")
+			return true
+		}
+		mod, ok := p.(core.Moderator)
+		if !ok {
+			_ = p.Reply(ctx, msg.ReplyCtx, "这个平台不能直接解禁")
+			return true
+		}
+		if err := mod.Unmute(ctx, msg.ReplyCtx, fields[1]); err != nil {
+			_ = p.Reply(ctx, msg.ReplyCtx, "解禁失败："+err.Error())
+			return true
+		}
+		_ = p.Reply(ctx, msg.ReplyCtx, "已解禁 "+fields[1])
 		return true
 	case "list", "sessions":
 		infos := b.store.List(msg.SessionKey)
@@ -953,15 +1702,18 @@ func (b *bot) handleCommand(ctx context.Context, p core.Platform, msg *core.Mess
 		return true
 	case "persona":
 		if len(fields) < 2 {
-			_ = p.Reply(ctx, msg.ReplyCtx, "可用人设："+strings.Join(b.prompts.PersonaNames(), "、"))
+			_ = p.Reply(ctx, msg.ReplyCtx, "可用人设："+strings.Join(b.promptsSnapshot().PersonaNames(), "、"))
 			return true
 		}
 		name := fields[1]
-		if _, ok := b.prompts.Personas[name]; !ok {
+		if _, ok := b.promptsSnapshot().Personas[name]; !ok {
 			_ = p.Reply(ctx, msg.ReplyCtx, "没有这个人设："+name)
 			return true
 		}
 		sess.Persona = name
+		// Old turns were written in the previous persona's voice and would keep
+		// leaking into answers, so a switch starts a clean conversation.
+		b.store.Reset(sess)
 		_ = b.store.Save(sess)
 		_ = p.Reply(ctx, msg.ReplyCtx, "好，切到 "+name+" 了 🐋")
 		return true
@@ -1101,6 +1853,14 @@ func (b *bot) handleCommand(ctx context.Context, p core.Platform, msg *core.Mess
 	return false
 }
 
+// promptsSnapshot returns the active prompt set. /reload swaps the pointer
+// under promptsMu; the maps themselves are never mutated after a load.
+func (b *bot) promptsSnapshot() *chat.Prompts {
+	b.promptsMu.RLock()
+	defer b.promptsMu.RUnlock()
+	return b.prompts
+}
+
 func (b *bot) isAdmin(userID string) bool {
 	for _, id := range strings.Split(b.cfg.QQ.AdminIDs, ",") {
 		if strings.TrimSpace(id) == userID {
@@ -1172,6 +1932,140 @@ func (b *bot) runCron(p core.Platform, job CronJob) {
 func isGroupSession(sessionKey string) bool {
 	parts := strings.Split(sessionKey, ":")
 	return len(parts) == 3 && parts[0] == "qq"
+}
+
+// digestPrefix begins a buffered group backlog (see qq's flushBuffer). Every line
+// inside it already carries its own "昵称(QQ): " head, so re-attributing the whole
+// blob to whoever triggered the flush would be wrong.
+const digestPrefix = "以下是你上次回复之后的群聊记录"
+
+// renderUserLine turns one stored user turn back into a model-readable line.
+func renderUserLine(name, userID, text string, images int) string {
+	if strings.HasPrefix(text, digestPrefix) {
+		return text
+	}
+	line := fmt.Sprintf("%s(%s): %s", name, userID, text)
+	if images > 0 && !strings.Contains(text, "[图片]") {
+		line += " [图片]"
+	}
+	return line
+}
+
+// controlMarkerRE matches the bracketed directives the QQ adapter consumes when
+// sending a reply (emoji reactions, moderation, recall, games). Mentions are
+// deliberately kept: the model learns the mention habit from its own history,
+// and a game turn recorded without [at:QQ] teaches it to drop the next one.
+var controlMarkerRE = regexp.MustCompile(`\[(?:emoji:\d+|mute:\d+:\d+|unmute:\d+|setadmin:\d+|unsetadmin:\d+|recall|game:start:\d+|game:end)\]`)
+
+var spaceRunsRE = regexp.MustCompile(`[ \t]{2,}`)
+
+// slashCommandLineRE matches a line that starts with a slash command, which is
+// what a bot-peer game expects as its answer.
+var slashCommandLineRE = regexp.MustCompile(`(?m)^\s*/`)
+
+// gameCommandLineRE matches a line whose head is a slash command, optionally
+// behind the [at:QQ] mention the peer reads first.
+var gameCommandLineRE = regexp.MustCompile(`^(?:\[at:\d+\]\s*)?/`)
+
+// gameCommandTokenRE finds a game command anywhere in a line.
+var gameCommandTokenRE = regexp.MustCompile(`/(?:我猜|猜|结束)`)
+
+// gameCommandOnly drops the analysis the model likes to put in front of a guess
+// while a peer game runs. The other bot parses the command from the head of the
+// message, so "R、A、T 都在…\n\n[at:…] /我猜单词是 trace" is read as chatter and
+// the turn is wasted. When a turn carries a command it is reduced to that
+// command alone; ordinary chatter is left untouched.
+func gameCommandOnly(p core.Platform, sessionKey, reply string) string {
+	gp, ok := p.(core.GamePeerProvider)
+	if !ok {
+		return reply
+	}
+	if _, active := gp.GamePeer(sessionKey); !active {
+		return reply
+	}
+	kept := make([]string, 0, 2)
+	for _, line := range strings.Split(reply, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case gameCommandLineRE.MatchString(line):
+			kept = append(kept, line)
+		case strings.Contains(line, "[at:") && strings.Contains(line[strings.Index(line, "[at:"):], "/"):
+			kept = append(kept, line[strings.Index(line, "[at:"):])
+		case gameCommandTokenRE.MatchString(line):
+			kept = append(kept, strings.TrimSpace(line[gameCommandTokenRE.FindStringIndex(line)[0]:]))
+		}
+	}
+	if len(kept) == 0 {
+		return reply
+	}
+	return strings.Join(kept, "\n")
+}
+
+// ensureGameMention keeps a bot-peer game playable. Later guesses sometimes lose
+// the [at:QQ] prefix the peer needs to route the command; without it the peer
+// silently ignores the turn and the game stalls. Only command lines are
+// addressed, so ordinary chatter during a game is left alone.
+func ensureGameMention(p core.Platform, sessionKey, reply string) string {
+	gp, ok := p.(core.GamePeerProvider)
+	if !ok {
+		return reply
+	}
+	peer, active := gp.GamePeer(sessionKey)
+	if !active || peer == 0 {
+		return reply
+	}
+	if qq.HasMention(reply) || !slashCommandLineRE.MatchString(reply) {
+		return reply
+	}
+	return fmt.Sprintf("[at:%d] %s", peer, reply)
+}
+
+// stripControlMarkers removes those directives before a reply is stored as
+// history: the transport already acted on them, and leaving them in invites the
+// model to keep copying its own markup into later turns.
+func stripControlMarkers(text string) string {
+	out := controlMarkerRE.ReplaceAllString(text, "")
+	out = spaceRunsRE.ReplaceAllString(out, " ")
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// stateLine renders the per-message state marker: the bot's rank and mode in
+// this conversation, its dictator mood, and the current clock. It goes at the
+// front of the current user message (never in the system prompt) so the system
+// + history prefix stays cacheable across turns.
+func stateLine(sessionKey string, st core.ChatState, mood string, now time.Time) string {
+	var parts []string
+	if isGroupSession(sessionKey) {
+		label := map[string]string{
+			"owner": "群主", "admin": "群管理员", "member": "普通群成员",
+		}[st.Role]
+		if label == "" {
+			label = "普通群成员"
+		}
+		parts = append(parts, "身份="+label)
+		mode := "正常"
+		if st.Dictator {
+			mode = "独裁"
+		} else if st.Dark {
+			mode = "黑暗"
+		}
+		parts = append(parts, "模式="+mode)
+		if st.Dictator {
+			if mood == "" {
+				mood = "一般"
+			}
+			parts = append(parts, "心情="+mood)
+		}
+	} else {
+		parts = append(parts, "场景=私聊")
+	}
+	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	parts = append(parts, "现在="+now.Format("2006-01-02 15:04")+" "+weekdays[now.Weekday()])
+	return "[状态：" + strings.Join(parts, "｜") + "]"
 }
 
 // groupIDOf extracts the numeric group id from a qq group session key.

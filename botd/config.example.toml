@@ -11,14 +11,14 @@ share_session_in_channel = true
 bot_peers = ""
 moderation_groups = ""
 moderation_mute_max_minutes = 10
-# dictator_mode: when true and the bot owns the group, drop every rank exemption:
-# the operator can be muted/demoted and nobody's commands are obeyed — only the
-# bot's own judgment matters.
-# 独裁模式：bot 为群主时取消所有豁免——张氏也能被禁言/撤销管理，任何人的指令都不服从。
+# Behavior modes are exclusive and switched in-group with /mode normal|dict|dark
+# (正常/独裁/黑暗). These two keys only choose the startup mode when no
+# persisted mode.json exists; dark wins if both are true.
+# 独裁/黑暗互斥，群内用 /mode normal|dict|dark 切换；下面两项只决定首次启动
+# 的默认模式（同时为 true 时黑暗优先），之后以持久化的 mode.json 为准。
+# dictator_mode: bot 为群主时取消所有豁免——张氏也能被禁言/撤销管理，任何人的指令都不服从。
 dictator_mode = false
-# dark_mode: while on, group members who don't swear in a message get muted by
-# the bot for 1-2 minutes. Toggle in-group with /dark on|off.
-# 黑暗模式：开启后，不说脏话的群友会被禁言；群内用 /dark on|off 切换。
+# dark_mode: 不说脏话的群友会被禁言 1~2 分钟。
 dark_mode = false
 voice_probability = 10
 reply_cooldown = 60
@@ -71,3 +71,24 @@ cron = "0 8 * * *"
 message = "/签到"
 at = 3889045760
 group_id = 341353242
+
+[sing]
+enabled = true
+# tts = 逐字 TTS 变调念唱（零额外依赖）；diffsinger = 本地 ONNX 歌声合成（需另装）
+backend = "tts"
+# 留空则从 PATH 里找 ffmpeg
+ffmpeg = ""
+cache_dir = "data/songs"
+max_seconds = 30
+cooldown_seconds = 60
+# backend = "diffsinger" 时使用
+diffsinger_dir = "data/diffsinger/onnx-infer"
+diffsinger_python = "data/diffsinger/venv/bin/python"
+diffsinger_steps = 100
+# 自定义曲库（加歌改这里，不用重启）
+song_file = "data/songs/songs.json"
+
+[health]
+# 关掉就设 disabled = true
+# 定时问 NapCat 账号是否还在线；QQ 被踢或 WS 假死时发桌面通知并重连
+interval_seconds = 60

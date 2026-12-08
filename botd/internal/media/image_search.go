@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // ImageResult is one image found by the image search tool.
@@ -18,8 +19,9 @@ type ImageResult struct {
 }
 
 // SearchImages queries image search engines and returns direct image links.
-// Bing is tried first (its result pages embed full-size "murl"s), then Baidu,
-// which handles Chinese subjects better.
+// Baidu is tried first (better Chinese results), then Bing as a fallback; the
+// first query of a process is retried once because Baidu's anonymous session
+// often answers empty until its cookies warm up.
 func (f *ImageFetcher) SearchImages(ctx context.Context, query string, limit int) ([]ImageResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -28,16 +30,18 @@ func (f *ImageFetcher) SearchImages(ctx context.Context, query string, limit int
 	if limit <= 0 {
 		limit = 10
 	}
-	var out []ImageResult
-	// Baidu is primary: its Chinese results are far more relevant. Bing is a
-	// fallback because its unauthenticated image results are often generic.
-	if rs := f.searchBaiduImages(ctx, query); len(rs) > 0 {
-		out = append(out, rs...)
-	}
-	if len(out) < limit {
-		if rs := f.searchBingImages(ctx, query); len(rs) > 0 {
-			out = append(out, rs...)
+	out := f.imageSearchOnce(ctx, query, limit)
+	if len(out) == 0 {
+		// Baidu's first anonymous query often comes back empty until the
+		// session cookie warms up (verified empirically: the same query
+		// succeeds right after). Retry once instead of telling the model
+		// "no images" on the very first search of a process.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(400 * time.Millisecond):
 		}
+		out = f.imageSearchOnce(ctx, query, limit)
 	}
 	seen := map[string]bool{}
 	kept := out[:0]
@@ -55,6 +59,20 @@ func (f *ImageFetcher) SearchImages(ctx context.Context, query string, limit int
 		return nil, fmt.Errorf("没有搜到图片")
 	}
 	return kept, nil
+}
+
+// imageSearchOnce queries Baidu (primary, better Chinese results) then Bing.
+func (f *ImageFetcher) imageSearchOnce(ctx context.Context, query string, limit int) []ImageResult {
+	var out []ImageResult
+	if rs := f.searchBaiduImages(ctx, query); len(rs) > 0 {
+		out = append(out, rs...)
+	}
+	if len(out) < limit {
+		if rs := f.searchBingImages(ctx, query); len(rs) > 0 {
+			out = append(out, rs...)
+		}
+	}
+	return out
 }
 
 func (f *ImageFetcher) searchBingImages(ctx context.Context, query string) []ImageResult {

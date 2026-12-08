@@ -34,22 +34,21 @@ type ReplyContextReconstructor interface {
 
 // Message is a normalized inbound message.
 type Message struct {
-	SessionKey   string
-	Platform     string
-	MessageID    string
-	Recalled     bool
-	ChannelID    string
-	UserID       string
-	UserName     string
-	ChatName     string
-	Content      string
-	Images       []ImageAttachment
-	Files        []FileAttachment
-	Audio        *AudioAttachment
-	ExtraContent string
-	ChannelKey   string
-	ReplyCtx     any
-	FromVoice    bool
+	SessionKey string
+	Platform   string
+	MessageID  string
+	Recalled   bool
+	ChannelID  string
+	UserID     string
+	UserName   string
+	ChatName   string
+	Content    string
+	Images     []ImageAttachment
+	Files      []FileAttachment
+	Audio      *AudioAttachment
+	ChannelKey string
+	ReplyCtx   any
+	FromVoice  bool
 	// Kept for transport compatibility; the chat harness does not use permission
 	// modes, so these are inert.
 	ModeOverride            string
@@ -87,10 +86,31 @@ type ImageSender interface {
 }
 
 // ModeResetter is implemented by platforms that switch in-group behavior modes
-// (such as /dict or /dark). It returns true once per switch so the harness can
+// (such as /mode). It returns true once per switch so the harness can
 // start a fresh conversation instead of judging old context by the new rules.
 type ModeResetter interface {
 	ConsumeModeReset(sessionKey string) bool
+}
+
+// ChatState is the bot's current authority snapshot for a conversation. The
+// harness folds it into the system prompt so a member's text cannot fake rank
+// or modes.
+type ChatState struct {
+	Role     string // "owner" | "admin" | "member"; empty for private chats
+	Dictator bool
+	Dark     bool
+}
+
+// ChatStateProvider is implemented by platforms that know the bot's rank and
+// behavior modes in a conversation.
+type ChatStateProvider interface {
+	ChatState(sessionKey string) ChatState
+}
+
+// GamePeerProvider is implemented by platforms that track a bot-to-bot game in
+// progress. The engine uses it to keep game turns textual and addressed.
+type GamePeerProvider interface {
+	GamePeer(sessionKey string) (peer int64, active bool)
 }
 
 // AudioSender is implemented by platforms that can send voice messages.
@@ -98,9 +118,10 @@ type AudioSender interface {
 	SendAudio(ctx context.Context, replyCtx any, audio []byte, format string) error
 }
 
-// VoiceSelector lets a platform pick a voice per conversation.
-type VoiceSelector interface {
-	SelectVoice(replyCtx any) string
+// Moderator is implemented by platforms that can mute members directly.
+type Moderator interface {
+	Mute(ctx context.Context, replyCtx any, userID string, minutes int) error
+	Unmute(ctx context.Context, replyCtx any, userID string) error
 }
 
 // VoiceGate lets a platform veto a voice reply for policy reasons.
@@ -182,10 +203,11 @@ func ConvertAudioToMP3(ctx context.Context, audio []byte, srcFormat string) ([]b
 // builtinCommands are the control commands the QQ transport treats as commands
 // rather than chat (they bypass the reply throttle).
 var builtinCommands = [][]string{
-	{"new"}, {"reset"}, {"persona"}, {"scope"}, {"game"}, {"bots"},
+	{"new"}, {"reset"}, {"reload"}, {"persona"}, {"scope"}, {"game"}, {"bots"}, {"abs"},
 	{"mute"}, {"unmute"}, {"help"}, {"status"}, {"list", "sessions"},
-	{"switch"}, {"name", "rename"}, {"facts"}, {"remember"}, {"forget"}, {"dict"}, {"dark"},
-	{"emo"}, {"tts"}, {"compress", "compact"},
+	{"switch"}, {"name", "rename"}, {"facts"}, {"remember"}, {"forget"}, {"mode"},
+	{"emo"}, {"tts"},
+	{"sing"}, {"compress", "compact"},
 }
 
 // IsBuiltinCommand reports whether raw names a built-in command.

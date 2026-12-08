@@ -30,6 +30,7 @@ type Session struct {
 	Name             string    `json:"name,omitempty"`
 	Key              string    `json:"key"` // chat key, e.g. qq:g:100
 	Persona          string    `json:"persona"`
+	VoiceOff         bool      `json:"voice_off,omitempty"`
 	Summary          string    `json:"summary,omitempty"`
 	Facts            []string  `json:"facts,omitempty"`
 	Messages         []Msg     `json:"messages"`
@@ -281,17 +282,21 @@ func (s *Store) Reset(sess *Session) {
 	sess.LastPromptTokens = 0
 }
 
-// LoadFacts returns chat-level long-term facts.
-func (s *Store) LoadFacts(key string) []string {
+// LoadFacts returns chat-level long-term facts and whether the file exists.
+// The flag matters: an empty file means "the user deleted everything", while a
+// missing file is an old session that still carries its facts inline.
+func (s *Store) LoadFacts(key string) ([]string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	data, err := os.ReadFile(filepath.Join(s.chatDir(key), "facts.json"))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var facts []string
-	_ = json.Unmarshal(data, &facts)
-	return facts
+	if err := json.Unmarshal(data, &facts); err != nil {
+		return nil, false
+	}
+	return facts, true
 }
 
 // SaveFacts writes chat-level long-term facts.

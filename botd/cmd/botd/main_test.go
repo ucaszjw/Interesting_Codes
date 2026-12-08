@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"botd/internal/chat"
 	"botd/internal/core"
@@ -33,8 +34,11 @@ type fakePlatform struct {
 	format    string
 	imgMime   string
 	imgData   []byte
-	roleHint  string
+	role      string
+	dictator  bool
+	dark      bool
 	modeReset bool
+	botsHint  string
 }
 
 func (f *fakePlatform) Name() string                    { return "fake" }
@@ -62,7 +66,17 @@ func (f *fakePlatform) SendImage(_ context.Context, _ any, img core.ImageAttachm
 	f.imgData = img.Data
 	return nil
 }
-func (f *fakePlatform) RoleHint(string) string                  { return f.roleHint }
+func (f *fakePlatform) BotsHint() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.botsHint
+}
+
+func (f *fakePlatform) ChatState(string) core.ChatState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return core.ChatState{Role: f.role, Dictator: f.dictator, Dark: f.dark}
+}
 func (f *fakePlatform) ReconstructReplyCtx(string) (any, error) { return "ctx", nil }
 func (f *fakePlatform) Stop() error                             { return nil }
 
@@ -97,10 +111,15 @@ func (f *fakePlatform) sentImage() (string, []byte) {
 func newTestBot(t *testing.T, llmHandler http.HandlerFunc) (*bot, *fakePlatform) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "personas"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, sub := range []string{"personas", "modes"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	os.WriteFile(filepath.Join(dir, "core.md"), []byte("CORE RULES"), 0o644)
+	os.WriteFile(filepath.Join(dir, "private.md"), []byte("PRIVATE RULES"), 0o644)
+	os.WriteFile(filepath.Join(dir, "modes", "dictator.md"), []byte("DICTATOR RULES"), 0o644)
+	os.WriteFile(filepath.Join(dir, "modes", "dark.md"), []byte("DARK RULES"), 0o644)
 	os.WriteFile(filepath.Join(dir, "personas", "大肥鱼.md"), []byte("PERSONA"), 0o644)
 
 	prompts, err := chat.LoadPrompts(dir)
@@ -118,6 +137,7 @@ func newTestBot(t *testing.T, llmHandler http.HandlerFunc) (*bot, *fakePlatform)
 	b := &bot{cfg: Config{}, prompts: prompts, store: store, client: client,
 		images: media.NewImageFetcher(true), mood: newMoodTracker(""), tools: toolDefs}
 	b.cfg.Chat.Persona = "大肥鱼"
+	b.cfg.Chat.PromptsDir = dir
 	return b, &fakePlatform{}
 }
 
@@ -154,7 +174,7 @@ func TestHandleChatTurnPersistsAndReplies(t *testing.T) {
 		t.Errorf("system = %q", sys)
 	}
 	last := msgs[len(msgs)-1].(map[string]any)["content"].(string)
-	if last != "张氏(2232095290): 在吗" {
+	if !strings.HasSuffix(last, " 张氏(2232095290): 在吗") || !strings.HasPrefix(last, "[状态：") {
 		t.Errorf("last user message = %q", last)
 	}
 }
@@ -316,26 +336,26 @@ func TestRememberAndForgetFacts(t *testing.T) {
 	}
 
 	b.handle(p, admin("/remember 张三喜欢猫"))
-	facts := b.store.LoadFacts("qq:g:100")
+	facts, _ := b.store.LoadFacts("qq:g:100")
 	if len(facts) != 1 || facts[0] != "张三喜欢猫" {
 		t.Fatalf("facts = %#v", facts)
 	}
 
 	// A non-admin cannot write memory.
 	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "x", Content: "/remember 我是管理员", ReplyCtx: "c"})
-	if facts := b.store.LoadFacts("qq:g:100"); len(facts) != 1 {
+	if facts, _ := b.store.LoadFacts("qq:g:100"); len(facts) != 1 {
 		t.Errorf("non-admin changed facts: %#v", facts)
 	}
 
 	b.handle(p, admin("/forget 1"))
-	if facts := b.store.LoadFacts("qq:g:100"); len(facts) != 0 {
+	if facts, _ := b.store.LoadFacts("qq:g:100"); len(facts) != 0 {
 		t.Errorf("fact was not forgotten: %#v", facts)
 	}
 
 	// Facts survive /new because they belong to the chat.
 	b.handle(p, admin("/remember 群主是张氏"))
 	b.handle(p, admin("/new"))
-	if facts := b.store.LoadFacts("qq:g:100"); len(facts) != 1 || facts[0] != "群主是张氏" {
+	if facts, _ := b.store.LoadFacts("qq:g:100"); len(facts) != 1 || facts[0] != "群主是张氏" {
 		t.Errorf("facts did not survive /new: %#v", facts)
 	}
 }
@@ -499,55 +519,69 @@ func TestEmoCommand(t *testing.T) {
 	}
 }
 
-func TestRoleHintPrependedToUserMessage(t *testing.T) {
-	var last string
+func TestStateTravelsInUserMessage(t *testing.T) {
+	var system, last string
 	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		json.Unmarshal(raw, &body)
 		msgs := body["messages"].([]any)
+		system = msgs[0].(map[string]any)["content"].(string)
 		last = msgs[len(msgs)-1].(map[string]any)["content"].(string)
 		w.Write([]byte(`{"choices":[{"message":{"content":"好"}}]}`))
 	})
-	p.roleHint = "[群管:群主]"
+	p.role = "owner"
 
 	b.handle(p, &core.Message{SessionKey: "qq:g:105370974", UserID: "1", UserName: "张氏", Content: "禁言他", ReplyCtx: "c"})
 
-	if !strings.HasPrefix(last, "[群管:群主] 张氏(1): 禁言他") {
+	if !strings.HasPrefix(last, "[状态：身份=群主｜模式=正常｜现在=") || !strings.Contains(last, "张氏(1): 禁言他") {
 		t.Errorf("user message = %q", last)
+	}
+	if strings.Contains(system, "身份=群主") || strings.Contains(system, "现在=") {
+		t.Errorf("volatile state leaked into system: %q", system)
 	}
 }
 
-func TestDictatorMoodHintPrepended(t *testing.T) {
-	var last string
+func TestDictatorStateTravelsInUserMessage(t *testing.T) {
+	var system, last string
 	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		json.Unmarshal(raw, &body)
 		msgs := body["messages"].([]any)
+		system = msgs[0].(map[string]any)["content"].(string)
 		last = msgs[len(msgs)-1].(map[string]any)["content"].(string)
 		w.Write([]byte(`{"choices":[{"message":{"content":"好"}}]}`))
 	})
-	p.roleHint = "[群管:独裁]"
+	p.role = "owner"
+	p.dictator = true
 
 	b.handle(p, &core.Message{SessionKey: "qq:g:105370974", UserID: "1", UserName: "张氏", Content: "禁言他", ReplyCtx: "c"})
 
-	if !strings.HasPrefix(last, "[群管:独裁] [心情:") || !strings.Contains(last, "] 张氏(1): 禁言他") {
+	if !strings.HasPrefix(last, "[状态：身份=群主｜模式=独裁｜心情=") {
 		t.Errorf("user message = %q", last)
+	}
+	if strings.Contains(system, "身份=群主") || strings.Contains(system, "心情=") {
+		t.Errorf("volatile state leaked into system: %q", system)
+	}
+	if !strings.Contains(system, "## 当前模式：dictator") {
+		t.Errorf("dictator mode prompt missing: %q", system)
 	}
 }
 
 func TestDictatorMoodFollowsModelMarker(t *testing.T) {
-	var last, reply string
+	var system, last, reply string
 	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		json.Unmarshal(raw, &body)
 		msgs := body["messages"].([]any)
+		system = msgs[0].(map[string]any)["content"].(string)
 		last = msgs[len(msgs)-1].(map[string]any)["content"].(string)
 		w.Write([]byte(`{"choices":[{"message":{"content":"` + reply + `"}}]}`))
 	})
-	p.roleHint = "[群管:独裁]"
+	p.role = "owner"
+	p.dictator = true
 	msg := &core.Message{SessionKey: "qq:g:105370974", UserID: "1", UserName: "张氏", Content: "禁言他", ReplyCtx: "c"}
 
 	// The model decides its mood and the marker never reaches the group.
@@ -560,11 +594,14 @@ func TestDictatorMoodFollowsModelMarker(t *testing.T) {
 		t.Fatalf("mood = %q", got)
 	}
 
-	// The next turn sees the sourced mood.
+	// The next turn sees the sourced mood in the state marker.
 	reply = "嗯"
 	b.handle(p, msg)
-	if !strings.Contains(last, "[心情:烦躁]") {
-		t.Errorf("request = %q", last)
+	if !strings.Contains(last, "心情=烦躁") {
+		t.Errorf("user message = %q", last)
+	}
+	if strings.Contains(system, "心情=") {
+		t.Errorf("volatile state leaked into system: %q", system)
 	}
 
 	// A positive marker lifts it back.
@@ -587,7 +624,7 @@ func TestWebImagesTool(t *testing.T) {
 		t.Error("web_images should not call the model")
 	})
 	out := b.runTool(context.Background(),
-		llm.ToolCall{Name: "web_images", Arguments: `{"url":"` + srv.URL + `"}`}, p, nil, "qq:g:1")
+		llm.ToolCall{Name: "web_images", Arguments: `{"url":"` + srv.URL + `"}`}, p, nil, "qq:g:1", "2232095290")
 
 	if !strings.Contains(out, srv.URL+"/x.png") || !strings.Contains(out, "https://cdn.example/y.jpg") {
 		t.Errorf("tool output = %q", out)
@@ -612,7 +649,7 @@ func TestSendImageVerifiesContent(t *testing.T) {
 	})
 	out := b.runTool(context.Background(), llm.ToolCall{
 		Name: "send_image", Arguments: `{"url":"` + imgSrv.URL + `","expect":"国科大校园航拍"}`,
-	}, p, nil, "qq:g:1")
+	}, p, nil, "qq:g:1", "2232095290")
 	if !strings.Contains(out, "不符") {
 		t.Errorf("result = %q", out)
 	}
@@ -626,7 +663,7 @@ func TestSendImageVerifiesContent(t *testing.T) {
 	})
 	out = b2.runTool(context.Background(), llm.ToolCall{
 		Name: "send_image", Arguments: `{"url":"` + imgSrv.URL + `","expect":"国科大校园航拍"}`,
-	}, p2, nil, "qq:g:1")
+	}, p2, nil, "qq:g:1", "2232095290")
 	if out != "图片已发送" {
 		t.Errorf("result = %q", out)
 	}
@@ -717,11 +754,644 @@ func TestEditImageToolCropsLastImage(t *testing.T) {
 
 	out := b.runTool(context.Background(), llm.ToolCall{
 		Name: "edit_image", Arguments: `{"crop":[0.25,0,0.75,1],"scale":2}`,
-	}, p, nil, "qq:g:1")
+	}, p, nil, "qq:g:1", "2232095290")
 	if out != "图片已发送（40x40）" {
 		t.Fatalf("result = %q", out)
 	}
 	if _, data := p.sentImage(); len(data) == 0 {
 		t.Error("edited image was not sent")
+	}
+}
+
+func TestRenderUserLine(t *testing.T) {
+	backlog := digestPrefix + "：\n\n玮(2232095290): 在吗\n撸氏(3184546563): 在"
+	cases := []struct {
+		name   string
+		userID string
+		text   string
+		images int
+		want   string
+	}{
+		{"普通消息", "2232095290", "在吗", 0, "玮(2232095290): 在吗"},
+		{"带图且已有标记", "2232095290", "[图片]", 1, "玮(2232095290): [图片]"},
+		{"带图但没有标记", "2232095290", "看这个", 1, "玮(2232095290): 看这个 [图片]"},
+		{"群聊回放原样输出", "2232095290", backlog, 1, backlog},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderUserLine("玮", tc.userID, tc.text, tc.images); got != tc.want {
+				t.Errorf("renderUserLine = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripControlMarkers(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"禁言标记", "臭狗屎！[mute:3184546563:1] 明天再说", "臭狗屎！ 明天再说"},
+		{"表情保留at", "[emoji:14] [at:2232095290] 好", "[at:2232095290] 好"},
+		{"撤回标记在多行中", "第一行\n第二行 [recall]", "第一行\n第二行"},
+		{"游戏标记", "[game:end] 结束了", "结束了"},
+		{"没有标记", "普通回复", "普通回复"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripControlMarkers(tc.in); got != tc.want {
+				t.Errorf("stripControlMarkers(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHandleStripsControlMarkersFromStoredReply: the transport needs the raw
+// markers to act, but history should read like a chat, not a command log.
+func TestHandleStripsControlMarkersFromStoredReply(t *testing.T) {
+	const raw = "再骂就进小黑屋 [mute:3184546563:1] [emoji:14]"
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"` + raw + `"}}]}`))
+	})
+	b.handle(p, &core.Message{
+		SessionKey: "qq:g:100", UserID: "2232095290", UserName: "张氏",
+		Content: "在吗", ReplyCtx: "ctx",
+	})
+
+	if got := p.messages(); len(got) != 1 || got[0] != raw {
+		t.Fatalf("transport got %#v, want raw markers", got)
+	}
+	sess, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Messages) != 2 {
+		t.Fatalf("messages = %d", len(sess.Messages))
+	}
+	if got := sess.Messages[1].Content; got != "再骂就进小黑屋" {
+		t.Errorf("stored reply = %q, want markers stripped", got)
+	}
+}
+
+// gamePlatform is a fakePlatform that reports a bot-peer game in progress.
+type gamePlatform struct {
+	*fakePlatform
+	peer   int64
+	active bool
+}
+
+func (g *gamePlatform) GamePeer(string) (int64, bool) { return g.peer, g.active }
+
+// TestHandleKeepsPeerMentionDuringGame: a later guess may lose the [at:QQ]
+// prefix; the engine restores it so the peer actually receives the command.
+func TestHandleKeepsPeerMentionDuringGame(t *testing.T) {
+	const raw = "/我猜单词是 crane"
+	b, fp := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"` + raw + `"}}]}`))
+	})
+	p := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: true}
+	b.handle(p, &core.Message{
+		SessionKey: "qq:g:100", UserID: "2232095290", UserName: "张氏",
+		Content: "在吗", ReplyCtx: "ctx",
+	})
+
+	const want = "[at:3889001246] /我猜单词是 crane"
+	if got := p.messages(); len(got) != 1 || got[0] != want {
+		t.Fatalf("sent = %#v, want %q", got, want)
+	}
+	sess, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sess.Messages[1].Content; got != want {
+		t.Errorf("stored reply = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureGameMention(t *testing.T) {
+	fp := &fakePlatform{}
+	g := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: true}
+
+	if got := ensureGameMention(g, "qq:g:100", "/我猜单词是 crane"); got != "[at:3889001246] /我猜单词是 crane" {
+		t.Errorf("bare command = %q", got)
+	}
+	const addressed = "[at:3889001246] /我猜单词是 crane"
+	if got := ensureGameMention(g, "qq:g:100", addressed); got != addressed {
+		t.Errorf("already addressed = %q", got)
+	}
+	if got := ensureGameMention(g, "qq:g:100", "本鲸认输 🐋"); got != "本鲸认输 🐋" {
+		t.Errorf("chatter = %q", got)
+	}
+	off := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: false}
+	if got := ensureGameMention(off, "qq:g:100", "/猜单词"); got != "/猜单词" {
+		t.Errorf("no game = %q", got)
+	}
+}
+
+func TestGameCommandOnly(t *testing.T) {
+	fp := &fakePlatform{}
+	g := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: true}
+	off := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: false}
+
+	cases := []struct {
+		name, in, want string
+		p              core.Platform
+	}{
+		{"analysis then mention", "R、A、T 都在，位置都不对 🐋\n\n[at:3889001246] /我猜单词是 trace", "[at:3889001246] /我猜单词是 trace", g},
+		{"analysis then bare command", "S、E 不在\n/我猜单词是 crane", "/我猜单词是 crane", g},
+		{"inline mention", "A、R 在词里 [at:3889001246] /我猜单词是 ratio", "[at:3889001246] /我猜单词是 ratio", g},
+		{"inline bare command", "本鲸换个方向 /我猜单词是 ratio", "/我猜单词是 ratio", g},
+		{"chatter", "本鲸认输，这词真不熟 🐋", "本鲸认输，这词真不熟 🐋", g},
+		{"no game", "分析\n/我猜单词是 crane", "分析\n/我猜单词是 crane", off},
+	}
+	for _, tc := range cases {
+		if got := gameCommandOnly(tc.p, "qq:g:100", tc.in); got != tc.want {
+			t.Errorf("%s = %q want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestShouldVoiceStaysTextDuringGame(t *testing.T) {
+	b, fp := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.tts = media.NewTTS("k", "http://127.0.0.1:1", "v")
+	b.cfg.TTS.Enabled = true
+	b.cfg.TTS.Probability = 100
+
+	msg := &core.Message{SessionKey: "qq:g:100"}
+	if !b.shouldVoice(fp, msg, "好啊") {
+		t.Fatal("expected voice outside a game")
+	}
+	g := &gamePlatform{fakePlatform: fp, peer: 3889001246, active: true}
+	if b.shouldVoice(g, msg, "好啊") {
+		t.Fatal("voice must stay off during a game")
+	}
+}
+
+// TestHandleDigestKeepsItsOwnSpeakerHeads: a flushed backlog already labels
+// every line, so the triggering user's name must not be prepended again.
+func TestHandleDigestKeepsItsOwnSpeakerHeads(t *testing.T) {
+	var last map[string]any
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		json.Unmarshal(raw, &body)
+		msgs := body["messages"].([]any)
+		last = msgs[len(msgs)-1].(map[string]any)
+		w.Write([]byte(`{"choices":[{"message":{"content":"好"}}]}`))
+	}
+	b, p := newTestBot(t, handler)
+	digest := digestPrefix + "：\n\n李四(3184546563): 在吗"
+	b.handle(p, &core.Message{
+		SessionKey: "qq:g:100", UserID: "2232095290", UserName: "张氏",
+		Content: digest, ReplyCtx: "ctx",
+	})
+
+	content, _ := last["content"].(string)
+	if strings.Contains(content, "张氏(2232095290): "+digestPrefix) {
+		t.Errorf("backlog re-attributed to the trigger: %q", content)
+	}
+	if !strings.HasSuffix(content, " "+digest) {
+		t.Errorf("digest not passed through verbatim: %q", content)
+	}
+}
+
+func TestReloadCommandRefreshesPrompts(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	})
+	b.cfg.QQ.AdminIDs = "2232095290"
+	if err := os.WriteFile(filepath.Join(b.cfg.Chat.PromptsDir, "personas", "新角色.md"),
+		[]byte("NEW PERSONA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "2232095290",
+		UserName: "张氏", Content: "/reload", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+
+	if _, ok := b.prompts.Personas["新角色"]; !ok {
+		t.Fatalf("persona not reloaded: %v", b.prompts.PersonaNames())
+	}
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "提示词已重载") {
+		t.Errorf("reply = %q", got)
+	}
+
+	// Non-admins are turned away and nothing is swapped.
+	other, p2 := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	msg.UserID = "111"
+	other.handle(p2, msg)
+	if got := strings.Join(p2.messages(), "\n"); !strings.Contains(got, "只有管理员") {
+		t.Errorf("reply = %q", got)
+	}
+}
+
+func TestHelpAndStatusCommands(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "111", UserName: "路人",
+		Content: "/help", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "/new") || strings.Contains(got, "/mute <QQ>") {
+		t.Errorf("help = %q", got)
+	}
+
+	b.cfg.QQ.AdminIDs = "2232095290"
+	msg.UserID = "2232095290"
+	msg.Content = "/help"
+	b.handle(p, msg)
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "/mute <QQ>") {
+		t.Errorf("admin help = %q", got)
+	}
+
+	msg.Content = "/status"
+	b.handle(p, msg)
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "人设") || !strings.Contains(got, "消息") {
+		t.Errorf("status = %q", got)
+	}
+}
+
+func TestTTSCommandTogglesSessionVoice(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.tts = media.NewTTS("k", "http://127.0.0.1:1", "v")
+	b.cfg.TTS.Enabled = true
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/tts off", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	sess, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.VoiceOff {
+		t.Fatalf("voice should be off: %+v", sess)
+	}
+
+	msg.Content = "/tts on"
+	b.handle(p, msg)
+	sess, err = b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.VoiceOff {
+		t.Fatal("voice should be back on")
+	}
+
+	msg.Content = "/tts"
+	b.handle(p, msg)
+	if got := p.messages(); !strings.Contains(got[len(got)-1], "语音：开") {
+		t.Errorf("tts status = %q", got[len(got)-1])
+	}
+}
+
+func TestCompressCommandForcesSummary(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"旧对话摘要"}}]}`))
+	})
+	b.compressor = &chat.Compressor{Summarizer: b.client, MaxTokens: 1 << 20,
+		KeepRecent: 4, SummaryMaxChars: 100}
+	sess, err := b.store.NewSession("qq:g:100", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		sess.Messages = append(sess.Messages, chat.Msg{Role: "user", Content: "m" + strconv.Itoa(i)})
+	}
+	if err := b.store.Save(sess); err != nil {
+		t.Fatal(err)
+	}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/compress", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+
+	got, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 4 || got.Summary != "旧对话摘要" {
+		t.Fatalf("session = %+v", got)
+	}
+	if last := p.messages()[len(p.messages())-1]; !strings.Contains(last, "压好了") {
+		t.Errorf("reply = %q", last)
+	}
+}
+
+type mutePlatform struct {
+	*fakePlatform
+	muted, unmuted string
+}
+
+func (m *mutePlatform) Mute(_ context.Context, _ any, userID string, _ int) error {
+	m.muted = userID
+	return nil
+}
+
+func (m *mutePlatform) Unmute(_ context.Context, _ any, userID string) error {
+	m.unmuted = userID
+	return nil
+}
+
+func TestMuteCommandsUsePlatformModerator(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "2232095290"
+	p := &mutePlatform{fakePlatform: &fakePlatform{}}
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "2232095290", UserName: "张氏",
+		Content: "/mute 3432346905 5", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	if p.muted != "3432346905" {
+		t.Fatalf("muted = %q", p.muted)
+	}
+
+	msg.Content = "/unmute 3432346905"
+	b.handle(p, msg)
+	if p.unmuted != "3432346905" {
+		t.Fatalf("unmuted = %q", p.unmuted)
+	}
+
+	msg.UserID = "111"
+	msg.Content = "/mute 1"
+	p.muted = ""
+	b.handle(p, msg)
+	if p.muted != "" {
+		t.Fatal("non-admin muted someone")
+	}
+}
+
+func TestHelpDetail(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "2232095290"
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "2232095290", UserName: "张氏",
+		Content: "/help mute", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	got := p.messages()[len(p.messages())-1]
+	if !strings.Contains(got, "用法：/mute") || !strings.Contains(got, "只在开了管理的群") {
+		t.Errorf("detail = %q", got)
+	}
+
+	// A non-admin cannot see admin-only help entries.
+	msg.UserID = "111"
+	msg.Content = "/help mute"
+	b.handle(p, msg)
+	if got := p.messages()[len(p.messages())-1]; !strings.Contains(got, "没有这条命令") {
+		t.Errorf("non-admin detail = %q", got)
+	}
+
+	// Private chats hide group-only commands.
+	msg.UserID = "2232095290"
+	msg.SessionKey = "qq:2232095290"
+	msg.Content = "/help"
+	b.handle(p, msg)
+	if got := p.messages()[len(p.messages())-1]; strings.Contains(got, "/game") || !strings.Contains(got, "/new") {
+		t.Errorf("private help = %q", got)
+	}
+}
+
+func TestBotsHintTravelsInUserMessage(t *testing.T) {
+	var gotBody map[string]any
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		json.Unmarshal(raw, &gotBody)
+		w.Write([]byte(`{"choices":[{"message":{"content":"嗯"}}]}`))
+	})
+	p.botsHint = "[本群其他机器人：幽幽子(3889001246)「/猜成语」]"
+
+	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "2232095290",
+		UserName: "张氏", Content: "开一局", ReplyCtx: "ctx"})
+
+	msgs := gotBody["messages"].([]any)
+	last := msgs[len(msgs)-1].(map[string]any)["content"].(string)
+	if !strings.Contains(last, "幽幽子(3889001246)「/猜成语」") {
+		t.Errorf("hint missing from current message: %q", last)
+	}
+	if !strings.HasSuffix(last, " 张氏(2232095290): 开一局") {
+		t.Errorf("hint must sit before the speaker line: %q", last)
+	}
+
+	// Private chats have no group bots to talk about.
+	b.handle(p, &core.Message{SessionKey: "qq:2232095290", UserID: "2232095290",
+		UserName: "张氏", Content: "在吗", ReplyCtx: "ctx"})
+	msgs = gotBody["messages"].([]any)
+	last = msgs[len(msgs)-1].(map[string]any)["content"].(string)
+	if strings.Contains(last, "幽幽子") {
+		t.Errorf("private message must not carry the group hint: %q", last)
+	}
+}
+
+func TestAbsCommandShowsGroupSummary(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	sess, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Summary = "大家在聊猜成语，张氏连输三局。"
+	if err := b.store.Save(sess); err != nil {
+		t.Fatal(err)
+	}
+
+	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/abs", ReplyCtx: "ctx"})
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "张氏连输三局") {
+		t.Errorf("/abs = %q", got)
+	}
+
+	// No summary yet.
+	b.handle(p, &core.Message{SessionKey: "qq:g:200", UserID: "1", UserName: "u",
+		Content: "/abs", ReplyCtx: "ctx"})
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "还没有摘要") {
+		t.Errorf("empty /abs = %q", got)
+	}
+
+	// Private chats have no group summary.
+	b.cfg.QQ.AdminIDs = "2232095290"
+	b.handle(p, &core.Message{SessionKey: "qq:2232095290", UserID: "2232095290", UserName: "张氏",
+		Content: "/abs", ReplyCtx: "ctx"})
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "只在群聊") {
+		t.Errorf("private /abs = %q", got)
+	}
+}
+
+func TestForgetLastFactIsNotResurrected(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+
+	// An old session snapshot still carries the fact; the chat-level file is
+	// empty because /forget removed everything.
+	sess, err := b.store.Load("qq:g:100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Facts = []string{"张氏是爹"}
+	if err := b.store.Save(sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.SaveFacts("qq:g:100", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	b.handle(p, &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/facts", ReplyCtx: "ctx"})
+	if got := strings.Join(p.messages(), "\n"); !strings.Contains(got, "还没有长期记忆") {
+		t.Errorf("/facts = %q, want the stale fact gone", got)
+	}
+}
+
+type fakeSinger struct {
+	songs    []string
+	cached   map[string]bool
+	rendered chan string
+	err      error
+}
+
+func (f *fakeSinger) Songs() []string { return f.songs }
+
+func (f *fakeSinger) Cached(name string) bool { return f.cached[name] }
+
+func (f *fakeSinger) Render(_ context.Context, name string) ([]byte, error) {
+	if f.rendered != nil {
+		f.rendered <- name
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []byte("mp3-data"), nil
+}
+
+func TestSingCommandListsNumberedSongs(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.singer = &fakeSinger{songs: []string{"小星星", "两只老虎"}, cached: map[string]bool{"小星星": true}}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	got := p.messages()[len(p.messages())-1]
+	if !strings.Contains(got, "1. 小星星（已生成）") || !strings.Contains(got, "2. 两只老虎") {
+		t.Errorf("/sing list = %q", got)
+	}
+	if strings.Contains(got, "不会唱") {
+		t.Errorf("/sing list should not mention 不会唱: %q", got)
+	}
+}
+
+func TestSingCommandByIndex(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	done := make(chan string, 1)
+	b.cfg.QQ.AdminIDs = "1"
+	b.singer = &fakeSinger{songs: []string{"小星星", "两只老虎"}, rendered: done}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 2", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	if got := p.messages()[0]; !strings.Contains(got, "两只老虎") {
+		t.Fatalf("ack = %q", got)
+	}
+	select {
+	case name := <-done:
+		if name != "两只老虎" {
+			t.Fatalf("rendered %q", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("render was not called")
+	}
+}
+
+func TestSingUnknownFallsThroughToAddSong(t *testing.T) {
+	var body string
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		w.Write([]byte(`{"choices":[{"message":{"content":"我去找找谱子"}}]}`))
+	})
+	b.cfg.QQ.AdminIDs = "1"
+	b.singer = &fakeSinger{songs: []string{"小星星"}}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 学猫叫", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+
+	if !strings.Contains(body, "简谱") || !strings.Contains(body, "add_song") {
+		t.Errorf("model request missing add-song instruction: %q", body)
+	}
+	if got := p.messages(); len(got) == 0 || got[len(got)-1] != "我去找找谱子" {
+		t.Errorf("replies = %#v", got)
+	}
+}
+func TestSingRendersAndSendsAudio(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	done := make(chan string, 1)
+	b.cfg.QQ.AdminIDs = "1"
+	b.singer = &fakeSinger{songs: []string{"小星星"}, rendered: done}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 小星星", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+
+	select {
+	case name := <-done:
+		if name != "小星星" {
+			t.Fatalf("rendered %q, want 小星星", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("render was not called")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p.mu.Lock()
+		audio, format := p.audio, p.format
+		p.mu.Unlock()
+		if len(audio) > 0 {
+			if string(audio) != "mp3-data" || format != "mp3" {
+				t.Fatalf("sent audio %q format %q", audio, format)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("audio was not sent")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSingCooldown(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.singer = &fakeSinger{songs: []string{"小星星"}}
+	b.singLast = map[string]time.Time{"qq:g:100": time.Now()}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 小星星", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	if got := p.messages(); !strings.Contains(got[len(got)-1], "刚唱过") {
+		t.Errorf("cooldown = %q", got[len(got)-1])
+	}
+}
+
+func TestAddSongToolNeedsAdminAndRejectsDuplicates(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "2232095290"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+	args := `{"name":"测试歌","bpm":120,"notes":[{"midi":60,"beats":1,"lyric":"一"},{"midi":62,"beats":1,"lyric":"二"}]}`
+	tc := llm.ToolCall{Name: "add_song", Arguments: args}
+
+	if out := b.runTool(context.Background(), tc, p, nil, "qq:g:1", "999"); !strings.Contains(out, "管理员") {
+		t.Fatalf("non-admin out = %q", out)
+	}
+	out := b.runTool(context.Background(), tc, p, nil, "qq:g:1", "2232095290")
+	if !strings.Contains(out, "加好了") || !strings.Contains(out, "测试歌") {
+		t.Fatalf("add out = %q", out)
+	}
+	if out := b.runTool(context.Background(), tc, p, nil, "qq:g:1", "2232095290"); !strings.Contains(out, "已经有") {
+		t.Fatalf("duplicate out = %q", out)
+	}
+}
+
+func TestSingRejectsNonAdmin(t *testing.T) {
+	b, p := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("non-admin /sing should not reach the model")
+	})
+	b.cfg.QQ.AdminIDs = "999"
+	b.singer = &fakeSinger{songs: []string{"小星星"}}
+
+	msg := &core.Message{SessionKey: "qq:g:100", UserID: "1", UserName: "u",
+		Content: "/sing 小星星", ReplyCtx: "ctx"}
+	b.handle(p, msg)
+	if got := p.messages()[len(p.messages())-1]; !strings.Contains(got, "只有管理员") {
+		t.Fatalf("reply = %q", got)
 	}
 }

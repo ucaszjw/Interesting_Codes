@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -60,13 +59,9 @@ type Platform struct {
 	emojiLikeDef   string // default emoji_id for reaction; "" = "76" (👍)
 	recallComment  bool   // comment when someone recalls a message in group
 	checkMute      bool   // skip sending if bot is muted in the group
-	whisperEnabled bool   // enable local Whisper ASR for voice messages
-	whisperModel   string // path to whisper model file (.bin)
-
-	// TTS: synthesis and gating live in core (see core/tts.go). The platform only
-	// picks the voice per persona and may thin out voice replies by probability.
-	voiceProbability int               // % chance an eligible reply is spoken; 0 = always (no gating)
-	personaVoices    map[string]string // persona tag -> voice name understood by the configured provider
+	// TTS: synthesis lives in core (see core/tts.go). The platform only thins out
+	// voice replies by probability.
+	voiceProbability int // % chance an eligible reply is spoken; 0 = always (no gating)
 
 	// Chat scope: which chat types the bot answers in. Switched at runtime by the
 	// admin-only /scope command and persisted under the data dir.
@@ -98,9 +93,6 @@ type Platform struct {
 
 	// Tracks which messages have received emoji reactions (avoids duplicates)
 	emojiReacted sync.Map // messageID string -> bool
-
-	// Persona mapping: sessionKey -> persona tag name
-	personaMap sync.Map
 
 	// Reply probability state per sessionKey
 	replyStateMap sync.Map
@@ -148,15 +140,11 @@ type Platform struct {
 	// APIs. Opt-in because these actions hit real people.
 	moderationGroups map[int64]bool
 	muteMaxMinutes   int
-	// dictatorMode removes every rank exemption while the bot owns a group: the
-	// operator can be muted/demoted and nobody's commands carry authority. It is
-	// toggled by /dict and persisted.
-	dictatorMode      atomic.Bool
-	dictatorStatePath string
-	// darkMode is the /dark rule: members who do not swear get muted. Also
-	// persisted, and it stacks with dictator mode.
-	darkMode      atomic.Bool
-	darkStatePath string
+	// mode is the current behavior mode. The three modes are mutually exclusive
+	// and switched in-group with /mode.
+	mode          atomic.Int32
+	modeStatePath string
+	observedPath  string
 
 	// modeResetPending records groups whose conversation should start fresh after
 	// a behavior-mode switch, so old context is not judged by the new rules.
@@ -187,8 +175,29 @@ type gameState struct {
 
 // observedBot is what a group's traffic revealed about another bot.
 type observedBot struct {
-	command  string // e.g. "/我猜MC是"
+	commands []string // most recent first, deduped; e.g. "/我猜MC是"
 	lastSeen time.Time
+}
+
+// addCommand moves cmd to the front, keeping the list deduped.
+func (ob *observedBot) addCommand(cmd string, at time.Time) (changed bool) {
+	idx := -1
+	for i, c := range ob.commands {
+		if c == cmd {
+			idx = i
+			break
+		}
+	}
+	if idx == 0 {
+		ob.lastSeen = at
+		return false
+	}
+	if idx > 0 {
+		ob.commands = append(ob.commands[:idx], ob.commands[idx+1:]...)
+	}
+	ob.commands = append([]string{cmd}, ob.commands...)
+	ob.lastSeen = at
+	return true
 }
 
 const (
@@ -352,8 +361,6 @@ func New(opts map[string]any) (core.Platform, error) {
 	emojiLike, _ := opts["emoji_like"].(bool)
 	recallComment, _ := opts["recall_comment"].(bool)
 	checkMute, _ := opts["check_mute"].(bool)
-	whisperEnabled, _ := opts["whisper_enabled"].(bool)
-	whisperModel, _ := opts["whisper_model"].(string)
 	voiceProbability := optInt(opts, "voice_probability")
 	replyProbability := optIntOr(opts, "reply_probability", 30)
 	replySkipPenalty := optIntOr(opts, "reply_skip_penalty", 1)
@@ -379,19 +386,18 @@ func New(opts map[string]any) (core.Platform, error) {
 	if muteMaxMinutes <= 0 {
 		muteMaxMinutes = 10
 	}
+	// Config booleans only choose the startup mode; /mode is authoritative and
+	// persists to mode.json. Dark wins if a legacy config has both on.
 	dictatorMode, _ := opts["dictator_mode"].(bool)
 	darkMode, _ := opts["dark_mode"].(bool)
+	initialMode := modeNormal
+	if darkMode {
+		initialMode = modeDark
+	} else if dictatorMode {
+		initialMode = modeDictator
+	}
 
 	emojiLikeDef, _ := opts["emoji_like_id"].(string)
-
-	personaVoices := map[string]string{}
-	if m, ok := opts["persona_voices"].(map[string]any); ok {
-		for persona, v := range m {
-			if voice, ok := v.(string); ok && voice != "" {
-				personaVoices[persona] = voice
-			}
-		}
-	}
 
 	// Chat scope: the config value is the default, a previously persisted /scope
 	// switch wins because it records the most recent explicit intent.
@@ -446,10 +452,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		emojiLike:             emojiLike,
 		recallComment:         recallComment,
 		checkMute:             checkMute,
-		whisperEnabled:        whisperEnabled,
-		whisperModel:          whisperModel,
 		voiceProbability:      voiceProbability,
-		personaVoices:         personaVoices,
 		chatScope:             chatScope,
 		scopePath:             scopePath,
 		replyProbability:      replyProbability,
@@ -463,23 +466,37 @@ func New(opts map[string]any) (core.Platform, error) {
 		seenNames:             map[int64]string{},
 		moderationGroups:      moderationGroups,
 		muteMaxMinutes:        muteMaxMinutes,
-		dictatorStatePath:     modeStatePath(opts, "dictator.json"),
-		darkStatePath:         modeStatePath(opts, "dark.json"),
+		modeStatePath:         modeStatePath(opts, "mode.json"),
+		observedPath:          modeStatePath(opts, "observed.json"),
 		modeResetPending:      map[int64]bool{},
 		botGroupRoles:         map[int64]groupRoleEntry{},
 		emojiLikeDef:          emojiLikeDef,
 		cronJobs:              cronJobs,
 		recentMessages:        make(map[int64]*recallEntry),
 	}
-	// Persisted /dict and /dark values win over the config defaults.
-	if saved, ok := loadModeFlag(p.dictatorStatePath); ok {
-		dictatorMode = saved
+	if saved, names, ok := loadObservedBots(p.observedPath); ok {
+		p.observed = saved
+		p.seenNames = names
 	}
-	if saved, ok := loadModeFlag(p.darkStatePath); ok {
-		darkMode = saved
+	// A persisted /mode wins over the config defaults. Failing that, migrate the
+	// old dictator.json / dark.json pair (dark wins if a legacy state had both).
+	if saved, ok := loadModeState(p.modeStatePath); ok {
+		initialMode = saved
+	} else {
+		legacyDictator, _ := loadModeFlag(modeStatePath(opts, "dictator.json"))
+		legacyDark, _ := loadModeFlag(modeStatePath(opts, "dark.json"))
+		if legacyDark {
+			initialMode = modeDark
+		} else if legacyDictator {
+			initialMode = modeDictator
+		}
+		if legacyDark || legacyDictator {
+			if err := saveModeState(p.modeStatePath, initialMode); err != nil {
+				slog.Warn("qq: migrate mode state failed", "error", err)
+			}
+		}
 	}
-	p.dictatorMode.Store(dictatorMode)
-	p.darkMode.Store(darkMode)
+	p.mode.Store(int32(initialMode))
 	return p, nil
 }
 
@@ -664,13 +681,16 @@ func (p *Platform) handleMessage(payload map[string]any) {
 			userName = nick
 		}
 	}
+	userName = sanitizeSenderName(userName)
+
+	// Learn which bot answers which command from every group message, including
+	// the ones we would answer. observe() only records; it never replies.
+	if msgType == "group" && userID != p.selfID {
+		p.observe(payload, userID, userName)
+	}
 
 	if !p.allowsSender(msgType, groupID, userID) {
-		// Strangers are never answered, but their traffic is how we learn what the
-		// other bots in this group can do — see observe().
-		if msgType == "group" {
-			p.observe(payload, userID, userName)
-		}
+		// Strangers are never answered; their traffic was still observed above.
 		return
 	}
 
@@ -749,16 +769,10 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		return
 	}
 
-	// /dict toggles dictator mode; only the operator may switch it, in both
-	// directions (otherwise it could never be turned off again).
-	if isCommand(text, "/dict") {
-		p.handleDictCommand(rctx, userID, text)
-		return
-	}
-
-	// /dark is the "swear or get muted" mode. Same admin-only toggle rule.
-	if isCommand(text, "/dark") {
-		p.handleDarkCommand(rctx, userID, text)
+	// /mode switches between normal, dictator and dark. Admin-only, and any
+	// switch starts a fresh conversation.
+	if isCommand(text, "/mode") {
+		p.handleModeCommand(rctx, userID, text)
 		return
 	}
 
@@ -775,24 +789,6 @@ func (p *Platform) handleMessage(payload map[string]any) {
 	var chatName string
 	if msgType == "group" {
 		chatName = p.resolveGroupName(groupID)
-		rctx.persona = p.personaFor(sessionKey)
-	}
-
-	// Set ExtraContent to indicate chat type so the agent can differentiate behavior
-	var extraContent string
-	shortReply := false
-
-	if msgType == "group" || (p.toolAdminOnly && !p.isAdmin(userID)) {
-		extraContent = "[群聊消息]"
-		// Add persona tag after [群聊消息] (before sender info)
-		if msgType == "group" {
-			extraContent = p.makeGroupExtraContent(sessionKey)
-			if userName != "" {
-				extraContent = fmt.Sprintf("%s %s(%d):", extraContent, userName, userID)
-			} else {
-				extraContent = fmt.Sprintf("%s (%d):", extraContent, userID)
-			}
-		}
 	}
 
 	// If tool_admin_only is set, non-admin users get the restricted mode.
@@ -803,29 +799,20 @@ func (p *Platform) handleMessage(payload map[string]any) {
 	// authorize tool use, and the engine enforces that at the point of decision —
 	// so a plain "好的" in chat is treated as chat, not as a refused approval.
 
-	// Handle /persona command (persona switching)
-	if msgType == "group" && isCommand(text, "/persona") {
-		name := strings.TrimSpace(text[len("/persona"):])
-		if name == "" || validPersonas[name] == "" {
+	// /persona accepts short aliases (gf, neko, ...). Normalise the argument to the
+	// persona name the agent's own handler knows, and let that handler own the
+	// switch: the adapter must not keep a second copy of the active persona.
+	if isCommand(text, "/persona") {
+		arg := strings.TrimSpace(text[len("/persona"):])
+		if arg == "" || validPersonas[arg] == "" {
 			p.Reply(context.Background(), rctx, "可用人设: "+personaListText())
 			return
 		}
-		mapped := validPersonas[name]
-		p.personaMap.Store(sessionKey, mapped)
-		// Auto /new to reset session with new persona
-		newMsg := &core.Message{
-			SessionKey:   sessionKey,
-			Platform:     "qq",
-			MessageID:    fmt.Sprintf("persona_%d", time.Now().UnixMilli()),
-			UserID:       strconv.FormatInt(userID, 10),
-			UserName:     userName,
-			Content:      "/new",
-			ExtraContent: extraContent,
-			ReplyCtx:     rctx,
+		if name := validPersonas[arg]; name != arg {
+			text = "/persona " + name
 		}
-		p.handler(p, newMsg)
-		return
 	}
+
 	// Bot peers are answered only while a game with them is running. That keeps two
 	// bots from chatting indefinitely and keeps every other bot quiet mid-game.
 	peerTurn := false
@@ -865,8 +852,6 @@ func (p *Platform) handleMessage(payload map[string]any) {
 			// shouldReply already logged whether it was the cooldown or the dice.
 			slog.Info("qq: skip, throttle", "session", sessionKey, "text", truncateText(text, 20))
 			return
-		} else {
-			shortReply = true
 		}
 	}
 
@@ -879,10 +864,6 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		}
 	}
 
-	// 概率触发时简短回复
-	if shortReply {
-		extraContent += " 简短回复，像日常聊天一样说一两句即可，不要长篇大论"
-	}
 	// Any picture the throttle held back rides along with this reply, so the
 	// "[图片]" line in the backlog finally has its attachment.
 	if deferred := p.takeImages(sessionKey); len(deferred) > 0 {
@@ -897,7 +878,6 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		UserName:     userName,
 		ChatName:     chatName,
 		Content:      text,
-		ExtraContent: extraContent,
 		Images:       images,
 		Audio:        audio,
 		FromVoice:    fromVoice,
@@ -952,6 +932,16 @@ func (p *Platform) handleGroupBan(payload map[string]any) {
 	operatorID := jsonInt64(payload, "operator_id")
 	duration := jsonInt64(payload, "duration")
 
+	slog.Info("qq: group ban notice", "group", groupID, "user", userID,
+		"operator", operatorID, "duration_s", duration)
+	// The bot already said what it did: its own moderation shows up in the reply
+	// it just sent ([mute:...]). Replaying it as a numeric operator would only
+	// tell the model that "someone" muted the member — nothing in the prompt says
+	// that operator is the bot itself.
+	if p.selfID != 0 && operatorID == p.selfID {
+		return
+	}
+
 	var line string
 	if duration > 0 {
 		line = fmt.Sprintf("[禁言] %d 禁言了 %d，时长 %s", operatorID, userID, formatBanDuration(duration))
@@ -959,8 +949,6 @@ func (p *Platform) handleGroupBan(payload map[string]any) {
 		line = fmt.Sprintf("[解禁] %d 解除了 %d 的禁言", operatorID, userID)
 	}
 	p.addSystemBufferLine(sessionKey, line)
-	slog.Info("qq: group ban notice", "group", groupID, "user", userID,
-		"operator", operatorID, "duration_s", duration)
 }
 
 func formatBanDuration(seconds int64) string {
@@ -1049,14 +1037,6 @@ func (p *Platform) handlePoke(payload map[string]any) {
 	var chatName string
 	if msgType == "group" {
 		chatName = p.resolveGroupName(groupID)
-		rctx.persona = p.personaFor(sessionKey)
-	}
-
-	var extraContent string
-	if msgType == "group" {
-		extraContent = fmt.Sprintf("%s (%d):", p.makeGroupExtraContent(sessionKey), userID)
-	} else if p.toolAdminOnly && !p.isAdmin(userID) {
-		extraContent = "[群聊消息]"
 	}
 
 	modeOverride := p.modeOverrideFor(msgType, userID)
@@ -1069,7 +1049,6 @@ func (p *Platform) handlePoke(payload map[string]any) {
 		UserName:     strconv.FormatInt(userID, 10),
 		ChatName:     chatName,
 		Content:      "poke",
-		ExtraContent: extraContent,
 		ModeOverride: modeOverride,
 		ReplyCtx:     rctx,
 	}
@@ -1210,20 +1189,14 @@ func (p *Platform) parseMessage(payload map[string]any) (string, []core.ImageAtt
 				// fetch_ptt_text asks NapCat for QQ's own recognition instead.
 				if !recognized {
 					if mid := jsonInt64(payload, "message_id"); mid != 0 {
-						if res, err := p.callAPI("fetch_ptt_text", map[string]any{"message_id": mid}); err == nil {
-							if tr, _ := res["text"].(string); strings.TrimSpace(tr) != "" {
-								textParts[len(textParts)-1] = "[语音转文字: " + strings.TrimSpace(tr) + "]"
-								recognized = true
-							}
-						}
-					}
-				}
-				// Voice-to-text via local Whisper (only if QQ had nothing)
-				if !recognized && p.whisperEnabled && p.whisperModel != "" {
-					slog.Info("qq: whisper processing", "has_url", data["url"] != nil)
-					if url, ok := data["url"].(string); ok && url != "" {
-						if transcript := p.transcribeAudio(url); transcript != "" {
-							textParts[len(textParts)-1] = "[语音: " + transcript + "]"
+						tr, err := p.fetchPttText(mid)
+						switch {
+						case tr != "":
+							textParts[len(textParts)-1] = "[语音转文字: " + tr + "]"
+							recognized = true
+						case err != nil:
+							slog.Warn("qq: voice transcription failed", "message_id", mid, "error", err)
+							textParts[len(textParts)-1] = "[语音消息(转写失败)]"
 						}
 					}
 				}
@@ -1272,11 +1245,76 @@ func (p *Platform) parseMessage(payload map[string]any) (string, []core.ImageAtt
 // senderHeaderRE matches a user-typed imitation of our "nickname(QQ):" header.
 var senderHeaderRE = regexp.MustCompile(`([^\s()（）\[\]]{1,32})\s*[(（]\s*(\d{5,12})\s*[)）]\s*[:：]`)
 
+// nameEscapes keeps a nickname from breaking the "nickname(QQ):" header or
+// smuggling adapter markers into it.
+var nameEscapes = strings.NewReplacer(
+	"(", "（", ")", "）", ":", "：",
+	"[", "［", "]", "］",
+	"<", "＜", ">", "＞",
+)
+
+// sanitizeSenderName removes invisible characters and header-breaking
+// punctuation from a nickname. A blank result becomes "群友" so the adapter
+// never emits an anonymous "(12345):" header the model might misread.
+func sanitizeSenderName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\n', '\r', '\t':
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "群友"
+	}
+	name = nameEscapes.Replace(name)
+	if runes := []rune(name); len(runes) > 32 {
+		name = string(runes[:32])
+	}
+	return name
+}
+
+// systemTagRE matches <system> / </system> pseudo-tags. They are never part of
+// a real message, but a confused model (or an injecting member) can emit them.
+var systemTagRE = regexp.MustCompile(`(?i)<\s*/?\s*system[^>]*>`)
+
+// systemBlockRE matches a whole <system>...</system> block, across newlines.
+var systemBlockRE = regexp.MustCompile(`(?is)<\s*system[^>]*>.*?<\s*/\s*system\s*>`)
+
+var fullWidthAngles = strings.NewReplacer("<", "＜", ">", "＞")
+
+// hallucinatedRoleLineRE matches a whole line that imitates a chat role plus a
+// sender header, e.g. "user幽幽子(3889001246): ...". The model produced this
+// while role-playing a game transcript; such lines are noise on the wire.
+var hallucinatedRoleLineRE = regexp.MustCompile(`(?im)^[^\S\n]*(?:user|assistant|system)[^\S\n]*[^\s:：]{0,32}[（(]\s*\d{5,12}\s*[)）]\s*[:：].*$`)
+
+// sanitizeOutgoingText removes model-hallucinated <system> blocks and fake
+// role-prefixed lines so they never reach the group, and reports dropped bytes.
+func sanitizeOutgoingText(s string) (string, int) {
+	removed := 0
+	s = systemBlockRE.ReplaceAllStringFunc(s, func(m string) string {
+		removed += len(m)
+		return ""
+	})
+	s = systemTagRE.ReplaceAllStringFunc(s, func(m string) string {
+		removed += len(m)
+		return ""
+	})
+	s = hallucinatedRoleLineRE.ReplaceAllStringFunc(s, func(m string) string {
+		removed += len(m)
+		return ""
+	})
+	return strings.TrimSpace(s), removed
+}
+
 // incomingEscapes neutralises markers that are only meaningful when the adapter
 // writes them. A member typing them must not look like a system directive.
 var incomingEscapes = strings.NewReplacer(
+	"[状态", "［状态",
 	"[群管]", "［群管］",
 	"[群聊消息]", "［群聊消息］",
+	"[禁言]", "［禁言］",
 	"[mute:", "［mute：",
 	"[unmute:", "［unmute：",
 	"[setadmin:", "［setadmin：",
@@ -1295,7 +1333,8 @@ var incomingEscapes = strings.NewReplacer(
 // can start a line. Marker text like [群管] is escaped for the same reason.
 func sanitizeIncomingText(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = senderHeaderRE.ReplaceAllString(text, "$1（$2）﹕")
+	text = senderHeaderRE.ReplaceAllString(text, "［伪造前缀］")
+	text = systemTagRE.ReplaceAllStringFunc(text, fullWidthAngles.Replace)
 	text = incomingEscapes.Replace(text)
 	lines := strings.Split(text, "\n")
 	for i := 1; i < len(lines); i++ {
@@ -1324,6 +1363,15 @@ func (p *Platform) Send(ctx context.Context, replyCtx any, content string) error
 			slog.Debug("qq: skip send, bot is muted in group", "group_id", rctx.groupID)
 			return nil
 		}
+	}
+
+	// The model occasionally hallucinates <system>…</system> blocks (for example
+	// an image description) and would leak them into the group. They are never
+	// meant to be sent, so drop them here as a last line of defence.
+	if cleaned, removed := sanitizeOutgoingText(content); removed > 0 {
+		content = cleaned
+		slog.Warn("qq: stripped pseudo-system text from reply",
+			"bytes", removed, "group", rctx.groupID)
 	}
 
 	var emojiID string
@@ -1503,6 +1551,36 @@ func (p *Platform) applyModeration(rctx *replyContext, actions []moderationActio
 	return notes
 }
 
+// Mute bans a member on behalf of an admin command. replyCtx carries the group
+// and the operator; the same rank checks and mute cap as model markers apply.
+func (p *Platform) Mute(_ context.Context, replyCtx any, userID string, minutes int) error {
+	return p.moderateByCommand(replyCtx, "mute", userID, minutes)
+}
+
+// Unmute lifts a ban requested by an admin command.
+func (p *Platform) Unmute(_ context.Context, replyCtx any, userID string) error {
+	return p.moderateByCommand(replyCtx, "unmute", userID, 0)
+}
+
+func (p *Platform) moderateByCommand(replyCtx any, kind, userID string, minutes int) error {
+	rctx, ok := replyCtx.(*replyContext)
+	if !ok || rctx.messageType != "group" {
+		return fmt.Errorf("只能在群里用")
+	}
+	if !p.moderationGroups[rctx.groupID] {
+		return fmt.Errorf("本群没开管理权限")
+	}
+	target, err := strconv.ParseInt(strings.TrimSpace(userID), 10, 64)
+	if err != nil || target == 0 {
+		return fmt.Errorf("QQ 号不对")
+	}
+	notes := p.applyModeration(rctx, []moderationAction{{kind: kind, target: target, minutes: minutes}})
+	if len(notes) > 0 {
+		return fmt.Errorf("%s", strings.Join(notes, "；"))
+	}
+	return nil
+}
+
 func (p *Platform) runModerationAction(rctx *replyContext, a moderationAction) error {
 	switch a.kind {
 	case "mute", "unmute":
@@ -1526,7 +1604,7 @@ func (p *Platform) moderateAdmin(rctx *replyContext, a moderationAction) error {
 	// Appointing an admin normally requires the operator's explicit request;
 	// revoking one may be the bot's own judgment. Dictator mode allows both
 	// without anyone's permission, and removes the operator's exemption.
-	dictator := p.dictatorMode.Load()
+	dictator := p.inDictator()
 	if a.kind == "setadmin" && !dictator && !p.isAdmin(rctx.userID) {
 		return fmt.Errorf("只有张氏能设立群管理")
 	}
@@ -1570,8 +1648,8 @@ func (p *Platform) moderateMute(rctx *replyContext, a moderationAction) error {
 	// The operator is normally never muted. Dictator mode removes that exemption
 	// when the bot owns the group; dark mode removes it outright — its rule is
 	// "no profanity, no voice", and 张氏 is not exempt.
-	if a.kind == "mute" && !p.darkMode.Load() &&
-		!(p.dictatorMode.Load() && botIsOwner) && p.isAdmin(a.target) {
+	if a.kind == "mute" && !p.inDark() &&
+		!(p.inDictator() && botIsOwner) && p.isAdmin(a.target) {
 		return fmt.Errorf("无法禁言")
 	}
 	// Membership is the hard check: it rejects invented QQ numbers, and it tells us
@@ -1789,6 +1867,31 @@ func (p *Platform) resolveGroupName(groupID int64) string {
 	return fallback
 }
 
+// CheckHealth asks NapCat whether the QQ account itself is still online. A
+// connected websocket is not enough: after a kick NapCat keeps accepting the
+// socket but pushes no events, so only get_status reveals the state.
+func (p *Platform) CheckHealth() (bool, error) {
+	data, err := p.callAPI("get_status", nil)
+	if err != nil {
+		return false, err
+	}
+	online, _ := data["online"].(bool)
+	return online, nil
+}
+
+// ForceReconnect closes the current websocket so readLoop's next read fails and
+// its reconnect loop dials a fresh session.
+func (p *Platform) ForceReconnect() {
+	p.mu.Lock()
+	conn := p.conn
+	p.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	slog.Warn("qq: health check requested a reconnect")
+	_ = conn.Close()
+}
+
 // ── OneBot API call via WebSocket ───────────────────────────────
 
 func (p *Platform) callAPI(action string, params map[string]any) (map[string]any, error) {
@@ -1843,12 +1946,16 @@ func (p *Platform) callAPIRaw(action string, params map[string]any) (json.RawMes
 		var resp struct {
 			Status  string          `json:"status"`
 			RetCode int             `json:"retcode"`
+			Message string          `json:"message"`
 			Data    json.RawMessage `json:"data"`
 		}
 		if json.Unmarshal(raw, &resp) != nil {
 			return nil, fmt.Errorf("qq: invalid API response")
 		}
 		if resp.RetCode != 0 {
+			if resp.Message != "" {
+				return nil, fmt.Errorf("qq: API %s failed (retcode=%d: %s)", action, resp.RetCode, resp.Message)
+			}
 			return nil, fmt.Errorf("qq: API %s failed (retcode=%d)", action, resp.RetCode)
 		}
 		return resp.Data, nil
@@ -1895,16 +2002,15 @@ func (p *Platform) handleGroupRecall(payload map[string]any) {
 	}
 
 	sessionKey := fmt.Sprintf("qq:g:%d", groupID)
-	rctx := &replyContext{messageType: "group", groupID: groupID, persona: p.personaFor(sessionKey)}
+	rctx := &replyContext{messageType: "group", groupID: groupID}
 	msg := &core.Message{
-		SessionKey:   sessionKey,
-		Platform:     "qq",
-		MessageID:    fmt.Sprintf("recall_%d_%d", groupID, time.Now().UnixMilli()),
-		UserID:       strconv.FormatInt(p.selfID, 10),
-		ChatName:     p.resolveGroupName(groupID),
-		Content:      prompt,
-		ExtraContent: p.makeGroupExtraContent(sessionKey),
-		ReplyCtx:     rctx,
+		SessionKey: sessionKey,
+		Platform:   "qq",
+		MessageID:  fmt.Sprintf("recall_%d_%d", groupID, time.Now().UnixMilli()),
+		UserID:     strconv.FormatInt(p.selfID, 10),
+		ChatName:   p.resolveGroupName(groupID),
+		Content:    prompt,
+		ReplyCtx:   rctx,
 	}
 	slog.Debug("qq: group recall handled", "group", groupID, "message_id", messageID)
 	p.handler(p, msg)
@@ -2101,86 +2207,39 @@ func (p *Platform) executeCronJob(groupID int64, prompt string, _ int) {
 
 	// Route through the AI handler so content is dynamically generated
 	sessionKey := fmt.Sprintf("qq:g:%d", groupID)
-	rctx := &replyContext{messageType: "group", groupID: groupID, persona: p.personaFor(sessionKey)}
+	rctx := &replyContext{messageType: "group", groupID: groupID}
 	msg := &core.Message{
-		SessionKey:   sessionKey,
-		Platform:     "qq",
-		MessageID:    fmt.Sprintf("cron_%d_%d", groupID, time.Now().UnixMilli()),
-		UserID:       strconv.FormatInt(p.selfID, 10),
-		ChatName:     p.resolveGroupName(groupID),
-		Content:      prompt,
-		ExtraContent: p.makeGroupExtraContent(sessionKey),
-		ReplyCtx:     rctx,
+		SessionKey: sessionKey,
+		Platform:   "qq",
+		MessageID:  fmt.Sprintf("cron_%d_%d", groupID, time.Now().UnixMilli()),
+		UserID:     strconv.FormatInt(p.selfID, 10),
+		ChatName:   p.resolveGroupName(groupID),
+		Content:    prompt,
+		ReplyCtx:   rctx,
 	}
 	slog.Info("qq: cron job executing", "group", groupID, "prompt", truncateText(prompt, 60))
 	p.handler(p, msg)
 }
 
-// defaultPersona is used when a group session has no /persona override. It has to
-// name a persona the prompt actually describes — TestDefaultPersonaIsSelectable
-// guards that.
-const defaultPersona = "大肥鱼"
-
-// personaFor returns the persona tag for a session, falling back to the default.
-func (p *Platform) personaFor(sessionKey string) string {
-	if tag, ok := p.personaMap.Load(sessionKey); ok {
-		if s, ok := tag.(string); ok && s != "" {
-			return s
-		}
-	}
-	return defaultPersona
-}
-
-func (p *Platform) makeGroupExtraContent(sessionKey string) string {
-	extra := "[群聊消息][" + p.personaFor(sessionKey) + "][" + timeContext() + "]"
-	if gid, ok := groupIDFromSessionKey(sessionKey); ok && p.moderationGroups[gid] {
-		switch p.botGroupRole(gid) {
-		case "owner":
-			extra += "[群管:群主]"
-		case "admin":
-			extra += "[群管:管理员]"
-		default:
-			extra += "[群管]"
-		}
-	}
-	if hint := p.observedBotsHint(); hint != "" {
-		extra += hint
-	}
-	return extra
-}
-
-// RoleHint returns the moderation marker for a session, e.g. "[群管:群主]", or
-// "" when the group is not moderation-enabled. The chat harness prepends this to
-// the current message so the model knows its rank, matching the prompt rules.
-func (p *Platform) RoleHint(sessionKey string) string {
+// ChatState reports the bot's rank and active modes for a conversation. The
+// harness renders it into the system prompt; keeping it out of the user message
+// means a member cannot fake authority by typing a rank marker.
+func (p *Platform) ChatState(sessionKey string) core.ChatState {
 	gid, ok := groupIDFromSessionKey(sessionKey)
-	if !ok || !p.moderationGroups[gid] {
-		return ""
+	if !ok {
+		return core.ChatState{}
 	}
 	role := p.botGroupRole(gid)
-	var hint string
-	switch role {
-	case "owner":
-		if p.dictatorMode.Load() {
-			hint = "[群管:独裁]"
-		} else {
-			hint = "[群管:群主]"
-		}
-	case "admin":
-		hint = "[群管:管理员]"
-	default:
-		hint = "[群管]"
+	if role == "" {
+		role = "member"
 	}
-	// Dark mode only matters where the bot can actually mute.
-	if p.darkMode.Load() && (role == "owner" || role == "admin") {
-		hint += "[群管:黑暗]"
+	return core.ChatState{
+		Role:     role,
+		Dictator: p.inDictator() && role == "owner",
+		Dark:     p.inDark() && (role == "owner" || role == "admin"),
 	}
-	return hint
 }
 
-// ConsumeModeReset reports whether a behavior mode flipped since this session
-// last ran. The harness starts a new conversation when it returns true, so the
-// model does not interpret old context under the new rules.
 func (p *Platform) ConsumeModeReset(sessionKey string) bool {
 	gid, ok := groupIDFromSessionKey(sessionKey)
 	if !ok {
@@ -2236,7 +2295,7 @@ func (p *Platform) observedBotsHint() string {
 		if name == "" {
 			name = strconv.FormatInt(e.uid, 10)
 		}
-		parts = append(parts, fmt.Sprintf("%s(%d)「%s」", name, e.uid, e.ob.command))
+		parts = append(parts, fmt.Sprintf("%s(%d)「%s」", name, e.uid, strings.Join(e.ob.commands, "、")))
 	}
 	return "[本群其他机器人：" + strings.Join(parts, "；") + "]"
 }
@@ -2248,11 +2307,11 @@ func (p *Platform) observe(payload map[string]any, userID int64, userName string
 	if len(segs) == 0 {
 		return
 	}
+	changed := false
 	p.observedMu.Lock()
-	defer p.observedMu.Unlock()
-
-	if userName != "" {
+	if userName != "" && p.seenNames[userID] != userName {
 		p.seenNames[userID] = userName
+		changed = true
 	}
 	for i, seg := range segs {
 		s, ok := seg.(map[string]any)
@@ -2265,34 +2324,127 @@ func (p *Platform) observe(payload map[string]any, userID int64, userName string
 		if err != nil || target == 0 || target == p.selfID {
 			continue
 		}
-		// The command is the first text segment right after the mention.
+		// The command is the text right after the mention. QQ sometimes splits
+		// one slash command into several text segments ("/" + "猜成语战绩 "),
+		// so join the consecutive text segments before parsing it.
+		var cmdText strings.Builder
 		for _, next := range segs[i+1:] {
 			n, ok := next.(map[string]any)
 			if !ok || n["type"] != "text" {
-				continue
+				break
 			}
 			nd, _ := n["data"].(map[string]any)
 			t, _ := nd["text"].(string)
-			t = strings.TrimSpace(t)
-			if t == "" {
-				continue
-			}
-			if !strings.HasPrefix(t, "/") {
-				break
-			}
-			cmd := strings.Fields(t)[0]
-			if ob, ok := p.observed[target]; ok {
-				ob.command = cmd
-				ob.lastSeen = time.Now()
-			} else {
-				if len(p.observed) >= maxObservedBots {
-					p.evictOldestObservedLocked()
-				}
-				p.observed[target] = &observedBot{command: cmd, lastSeen: time.Now()}
-			}
+			cmdText.WriteString(t)
+		}
+		t := strings.TrimSpace(cmdText.String())
+		if !strings.HasPrefix(t, "/") {
 			break
 		}
+		cmd := strings.Fields(t)[0]
+		if cmd == "/" {
+			break
+		}
+		if ob, ok := p.observed[target]; ok {
+			if ob.addCommand(cmd, time.Now()) {
+				changed = true
+			}
+		} else {
+			if len(p.observed) >= maxObservedBots {
+				p.evictOldestObservedLocked()
+			}
+			p.observed[target] = &observedBot{commands: []string{cmd}, lastSeen: time.Now()}
+			changed = true
+		}
 	}
+	p.observedMu.Unlock()
+	if changed {
+		p.saveObservedBots()
+	}
+}
+
+// BotsHint exposes what we learned about other bots to the chat engine.
+func (p *Platform) BotsHint() string { return p.observedBotsHint() }
+
+// observedBotFile is the on-disk shape of observedBot.
+type observedBotFile struct {
+	Commands []string  `json:"commands,omitempty"`
+	Command  string    `json:"command,omitempty"` // legacy single-command shape
+	Name     string    `json:"name,omitempty"`
+	LastSeen time.Time `json:"last_seen"`
+}
+
+// saveObservedBots writes the learned table so it survives a restart.
+func (p *Platform) saveObservedBots() {
+	if p.observedPath == "" {
+		return
+	}
+	p.observedMu.Lock()
+	out := make(map[string]observedBotFile, len(p.observed))
+	for uid, ob := range p.observed {
+		out[strconv.FormatInt(uid, 10)] = observedBotFile{
+			Commands: ob.commands, Name: p.seenNames[uid], LastSeen: ob.lastSeen,
+		}
+	}
+	p.observedMu.Unlock()
+
+	data, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p.observedPath), 0o755); err != nil {
+		slog.Warn("qq: save observed bots", "error", err)
+		return
+	}
+	if err := os.WriteFile(p.observedPath, data, 0o644); err != nil {
+		slog.Warn("qq: save observed bots", "error", err)
+	}
+}
+
+// loadObservedBots restores the learned table (and the display names).
+func loadObservedBots(path string) (map[int64]*observedBot, map[int64]string, bool) {
+	if path == "" {
+		return nil, nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, false
+	}
+	var in map[string]observedBotFile
+	if err := json.Unmarshal(data, &in); err != nil {
+		slog.Warn("qq: load observed bots", "error", err)
+		return nil, nil, false
+	}
+	bots := make(map[int64]*observedBot, len(in))
+	names := make(map[int64]string, len(in))
+	for raw, f := range in {
+		uid, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || uid == 0 {
+			continue
+		}
+		saved := f.Commands
+		if len(saved) == 0 && f.Command != "" {
+			saved = []string{f.Command}
+		}
+		cmds := make([]string, 0, len(saved))
+		seen := make(map[string]bool, len(saved))
+		for _, c := range saved {
+			c = strings.TrimSpace(c)
+			if c == "" || c == "/" || seen[c] {
+				continue
+			}
+			seen[c] = true
+			cmds = append(cmds, c)
+		}
+		if len(cmds) == 0 {
+			continue
+		}
+		bots[uid] = &observedBot{commands: cmds, lastSeen: f.LastSeen}
+		if f.Name != "" {
+			names[uid] = f.Name
+		}
+	}
+	return bots, names, true
 }
 
 func (p *Platform) evictOldestObservedLocked() {
@@ -2351,6 +2503,30 @@ func (p *Platform) handleGameCommand(rctx *replyContext, userID int64, text stri
 }
 
 // handleBotsCommand dumps what we passively learned about other bots.
+// observedBotsReport lists every bot with all of its learned commands.
+func (p *Platform) observedBotsReport() string {
+	p.observedMu.Lock()
+	defer p.observedMu.Unlock()
+	type entry struct {
+		uid int64
+		ob  *observedBot
+	}
+	entries := make([]entry, 0, len(p.observed))
+	for uid, ob := range p.observed {
+		entries = append(entries, entry{uid, ob})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].ob.lastSeen.After(entries[j].ob.lastSeen) })
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := p.seenNames[e.uid]
+		if name == "" {
+			name = strconv.FormatInt(e.uid, 10)
+		}
+		lines = append(lines, fmt.Sprintf("%s(%d)：%s", name, e.uid, strings.Join(e.ob.commands, "、")))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (p *Platform) handleBotsCommand(rctx *replyContext, userID int64) {
 	reply := func(msg string) {
 		if err := p.Reply(context.Background(), rctx, msg); err != nil {
@@ -2366,19 +2542,8 @@ func (p *Platform) handleBotsCommand(rctx *replyContext, userID int64) {
 		reply("还没观察到别的机器人的用法。")
 		return
 	}
-	reply("学到的机器人：" + hint)
+	reply("学到的机器人：\n" + p.observedBotsReport())
 }
-
-// timeContext renders the current local time so the agent has a clock. Without it
-// the model can only guess "now" from its training data, which makes it useless
-// for anything hour-dependent ("都这个点了还不睡?" / "现在几点").
-func timeContext() string {
-	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-	now := time.Now()
-	return now.Format("2006-01-02 15:04") + " " + weekdays[now.Weekday()]
-}
-
-// ── Message buffer ──────────────────────────────
 
 func (p *Platform) addToBuffer(sessionKey string, userName string, userID int64, text string) {
 	if userName != "" {
@@ -2578,56 +2743,39 @@ func (p *Platform) shouldReply(sessionKey string, text string) bool {
 
 // ── Voice transcription ─────────────────────────
 
-// transcribeAudio downloads an audio file and runs Whisper via FFmpeg pipe to get text.
-func (p *Platform) transcribeAudio(url string) string {
-	data, _, err := downloadFile(url)
-	if err != nil {
-		slog.Info("qq: whisper download failed", "error", err)
-		return ""
+// pttRetryDelays spaces out the attempts to read QQ's transcript for a voice
+// message. The first request for a freshly received voice almost always comes
+// back empty: QQ starts the conversion and only writes the text a moment
+// later, after which the same request returns it in milliseconds.
+var pttRetryDelays = []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond}
+
+// fetchPttText asks NapCat for QQ's own speech-to-text result, retrying briefly
+// while QQ finishes converting. It returns "" plus the last error when every
+// attempt failed.
+func (p *Platform) fetchPttText(messageID int64) (string, error) {
+	var lastErr error
+	for attempt, wait := range pttRetryDelays {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		res, err := p.callAPI("fetch_ptt_text", map[string]any{"message_id": messageID})
+		if err != nil {
+			lastErr = err
+			// Waiting cannot fix a connection that is gone.
+			if strings.Contains(err.Error(), "not connected") || strings.Contains(err.Error(), "ws write") {
+				return "", err
+			}
+			continue
+		}
+		if tr, _ := res["text"].(string); strings.TrimSpace(tr) != "" {
+			if attempt > 0 {
+				slog.Info("qq: voice transcribed after retry", "message_id", messageID, "attempt", attempt)
+			}
+			return strings.TrimSpace(tr), nil
+		}
+		lastErr = fmt.Errorf("empty transcript")
 	}
-
-	// Write raw audio to temp file
-	rawFile := filepath.Join(os.TempDir(), fmt.Sprintf("qq_raw_%d", time.Now().UnixNano()))
-	if err := os.WriteFile(rawFile, data, 0644); err != nil {
-		slog.Info("qq: whisper write failed", "error", err)
-		return ""
-	}
-	defer os.Remove(rawFile)
-
-	// Convert to WAV via FFmpeg (AMR/SILK → PCM)
-	wavFile := rawFile + ".wav"
-	defer os.Remove(wavFile)
-
-	ffmpeg := exec.Command("ffmpeg", "-y", "-i", rawFile, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavFile)
-	if err := ffmpeg.Run(); err != nil {
-		slog.Info("qq: whisper ffmpeg convert failed", "error", err)
-		return ""
-	}
-
-	outFile := rawFile + ".txt"
-	defer os.Remove(outFile)
-
-	cmd := exec.Command("whisper-cli",
-		"-m", p.whisperModel,
-		"-f", wavFile,
-		"-of", rawFile,
-		"-otxt",
-		"-l", "zh",
-	)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		slog.Warn("qq: whisper failed", "error", err, "output", string(output))
-		return ""
-	}
-
-	transcript, err := os.ReadFile(outFile)
-	if err != nil {
-		slog.Info("qq: whisper read output failed", "error", err)
-		return ""
-	}
-
-	result := strings.TrimSpace(string(transcript))
-	slog.Info("qq: whisper transcript", "text", truncateText(result, 60))
-	return result
+	return "", lastErr
 }
 
 // ── Voice (TTS) ─────────────────────────────────
@@ -2671,17 +2819,6 @@ func (p *Platform) SendAudio(ctx context.Context, replyCtx any, audio []byte, fo
 	return err
 }
 
-// SelectVoice returns the TTS voice configured for the speaker's current
-// persona, or "" to fall back to the global [tts] voice.
-// Implements core.VoiceSelector.
-func (p *Platform) SelectVoice(replyCtx any) string {
-	rctx, ok := replyCtx.(*replyContext)
-	if !ok || rctx.persona == "" {
-		return ""
-	}
-	return p.personaVoices[rctx.persona]
-}
-
 // voiceNoiseRE matches adapter-only markers. They are instructions (mute, @,
 // game state, emoji reaction) executed on the text send path — never speech.
 var voiceNoiseRE = regexp.MustCompile(`\[(?:mute|unmute|setadmin|unsetadmin):\d+(?::\d+)?\]|\[recall\]|\[game:[^\]]*\]|\[at:\d+\]|\[emoji:\d+\]`)
@@ -2689,6 +2826,9 @@ var voiceNoiseRE = regexp.MustCompile(`\[(?:mute|unmute|setadmin|unsetadmin):\d+
 // HasActionMarkers reports whether text carries adapter markers that must go
 // through the text send path (they trigger actions and are never speech).
 func HasActionMarkers(text string) bool { return voiceNoiseRE.MatchString(text) }
+
+// HasMention reports whether text carries an [at:QQ] marker.
+func HasMention(text string) bool { return atMarker.MatchString(text) }
 
 // AllowVoice thins out voice replies by probability so the group does not get
 // spoken word for every message. A reply that answers a voice message is always
@@ -2713,9 +2853,8 @@ func (p *Platform) AllowVoice(replyCtx any, text string, fromVoice bool) bool {
 }
 
 var (
-	_ core.AudioSender   = (*Platform)(nil)
-	_ core.VoiceSelector = (*Platform)(nil)
-	_ core.VoiceGate     = (*Platform)(nil)
+	_ core.AudioSender = (*Platform)(nil)
+	_ core.VoiceGate   = (*Platform)(nil)
 )
 
 // ── Chat scope ──────────────────────────────────
@@ -2767,15 +2906,52 @@ func (p *Platform) scopeBlocks(msgType, text string) bool {
 	return !isCommand(text, "/scope")
 }
 
-// handleScopeCommand implements the admin-only /scope command.
-func (p *Platform) handleDictCommand(rctx *replyContext, userID int64, text string) {
+// behaviorMode is the group's active rule set. The three modes are mutually
+// exclusive: there is exactly one at any time.
+type behaviorMode int32
+
+const (
+	modeNormal behaviorMode = iota
+	modeDictator
+	modeDark
+)
+
+func (m behaviorMode) String() string {
+	switch m {
+	case modeDictator:
+		return "独裁"
+	case modeDark:
+		return "黑暗"
+	default:
+		return "正常"
+	}
+}
+
+func parseBehaviorMode(s string) (behaviorMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "normal", "none", "off", "正常", "关":
+		return modeNormal, true
+	case "dict", "dictator", "独裁":
+		return modeDictator, true
+	case "dark", "黑暗":
+		return modeDark, true
+	}
+	return modeNormal, false
+}
+
+func (p *Platform) currentMode() behaviorMode { return behaviorMode(p.mode.Load()) }
+func (p *Platform) inDictator() bool          { return p.currentMode() == modeDictator }
+func (p *Platform) inDark() bool              { return p.currentMode() == modeDark }
+
+// handleModeCommand implements /mode: normal | dict | dark (Chinese aliases work).
+func (p *Platform) handleModeCommand(rctx *replyContext, userID int64, text string) {
 	reply := func(msg string) {
 		if err := p.Reply(context.Background(), rctx, msg); err != nil {
-			slog.Warn("qq: reply to /dict failed", "error", err)
+			slog.Warn("qq: reply to /mode failed", "error", err)
 		}
 	}
 	if !p.isAdmin(userID) {
-		reply("只有张氏能切换独裁模式。")
+		reply("只有张氏能切换模式。")
 		return
 	}
 	fields := strings.Fields(text)
@@ -2784,75 +2960,32 @@ func (p *Platform) handleDictCommand(rctx *replyContext, userID int64, text stri
 		arg = strings.ToLower(fields[1])
 	}
 	switch arg {
-	case "on", "true", "1", "开", "开启":
-		p.setDictatorMode(true)
-		reply("独裁模式已开启：群主是 bot 时，张氏也不再享有豁免，任何人的权限指令都不服从。已开新会话。")
-	case "off", "false", "0", "关", "关闭":
-		p.setDictatorMode(false)
-		reply("独裁模式已关闭。已开新会话。")
 	case "", "status", "状态":
-		state := "关闭"
-		if p.dictatorMode.Load() {
-			state = "开启"
-		}
-		reply("独裁模式当前：" + state + "。用法：/dict on|off")
+		reply("当前模式：" + p.currentMode().String() + "。用法：/mode normal|dict|dark（正常/独裁/黑暗）")
 	default:
-		reply("用法：/dict on|off")
+		m, ok := parseBehaviorMode(arg)
+		if !ok {
+			reply("用法：/mode normal|dict|dark（正常/独裁/黑暗）")
+			return
+		}
+		if p.currentMode() == m {
+			reply("当前已经是" + m.String() + "模式。")
+			return
+		}
+		p.setMode(m)
+		reply("已切到" + m.String() + "模式。已开新会话。")
 	}
 }
 
-// handleDarkCommand implements /dark: members who do not swear get muted.
-func (p *Platform) handleDarkCommand(rctx *replyContext, userID int64, text string) {
-	reply := func(msg string) {
-		if err := p.Reply(context.Background(), rctx, msg); err != nil {
-			slog.Warn("qq: reply to /dark failed", "error", err)
-		}
-	}
-	if !p.isAdmin(userID) {
-		reply("只有张氏能切换黑暗模式。")
-		return
-	}
-	fields := strings.Fields(text)
-	arg := ""
-	if len(fields) > 1 {
-		arg = strings.ToLower(fields[1])
-	}
-	switch arg {
-	case "on", "true", "1", "开", "开启":
-		p.setDarkMode(true)
-		reply("黑暗模式已开启：不说脏话的群友会被禁言。已开新会话。")
-	case "off", "false", "0", "关", "关闭":
-		p.setDarkMode(false)
-		reply("黑暗模式已关闭。已开新会话。")
-	case "", "status", "状态":
-		state := "关闭"
-		if p.darkMode.Load() {
-			state = "开启"
-		}
-		reply("黑暗模式当前：" + state + "。用法：/dark on|off")
-	default:
-		reply("用法：/dark on|off")
-	}
-}
-
-// setDictatorMode updates the flag and persists it so a restart keeps it.
-func (p *Platform) setDictatorMode(enabled bool) {
-	p.dictatorMode.Store(enabled)
-	if err := saveModeFlag(p.dictatorStatePath, enabled); err != nil {
-		slog.Warn("qq: save dictator mode failed", "error", err)
+// setMode switches the active rule set, persists it and queues a fresh
+// conversation for every moderated group.
+func (p *Platform) setMode(m behaviorMode) {
+	old := behaviorMode(p.mode.Swap(int32(m)))
+	if err := saveModeState(p.modeStatePath, m); err != nil {
+		slog.Warn("qq: save mode failed", "error", err)
 	}
 	p.markModeResetAll()
-	slog.Info("qq: dictator mode changed", "enabled", enabled)
-}
-
-// setDarkMode updates the dark-mode flag and persists it.
-func (p *Platform) setDarkMode(enabled bool) {
-	p.darkMode.Store(enabled)
-	if err := saveModeFlag(p.darkStatePath, enabled); err != nil {
-		slog.Warn("qq: save dark mode failed", "error", err)
-	}
-	p.markModeResetAll()
-	slog.Info("qq: dark mode changed", "enabled", enabled)
+	slog.Info("qq: mode changed", "from", old.String(), "to", m.String())
 }
 
 // markModeResetAll queues a fresh conversation for every moderated group on
@@ -3055,6 +3188,45 @@ func saveModeFlag(path string, enabled bool) error {
 	return os.Rename(tmp, path)
 }
 
+func loadModeState(path string) (behaviorMode, bool) {
+	if path == "" {
+		return modeNormal, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return modeNormal, false
+	}
+	var st struct {
+		Mode string `json:"mode"`
+	}
+	if json.Unmarshal(data, &st) != nil {
+		return modeNormal, false
+	}
+	return parseBehaviorMode(st.Mode)
+}
+
+func saveModeState(path string, m behaviorMode) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	name := "normal"
+	switch m {
+	case modeDictator:
+		name = "dictator"
+	case modeDark:
+		name = "dark"
+	}
+	data, _ := json.Marshal(map[string]string{"mode": name})
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // sanitizePathPart keeps letters, digits and a few punctuation marks so project
 // names (including non-ASCII ones) map to a safe single path segment.
 func sanitizePathPart(s string) string {
@@ -3080,7 +3252,6 @@ type replyContext struct {
 	userID      int64
 	groupID     int64
 	messageID   int32
-	persona     string // current persona tag for TTS
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
@@ -3090,14 +3261,13 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		return nil, fmt.Errorf("qq: invalid session key %q", sessionKey)
 	}
 	if len(parts) == 3 {
-		persona := p.personaFor(sessionKey)
 		if parts[1] == "g" {
 			gid, _ := strconv.ParseInt(parts[2], 10, 64)
-			return &replyContext{messageType: "group", groupID: gid, persona: persona}, nil
+			return &replyContext{messageType: "group", groupID: gid}, nil
 		}
 		gid, _ := strconv.ParseInt(parts[1], 10, 64)
 		uid, _ := strconv.ParseInt(parts[2], 10, 64)
-		return &replyContext{messageType: "group", groupID: gid, userID: uid, persona: persona}, nil
+		return &replyContext{messageType: "group", groupID: gid, userID: uid}, nil
 	}
 	uid, _ := strconv.ParseInt(parts[1], 10, 64)
 	return &replyContext{messageType: "private", userID: uid}, nil
@@ -3154,6 +3324,16 @@ func (p *Platform) gamePeer(groupID int64) (int64, bool) {
 	}
 	g.expiresAt = time.Now().Add(gameTTL)
 	return g.peer, true
+}
+
+// GamePeer implements core.GamePeerProvider so the engine can tell whether a
+// session is mid-game with another bot.
+func (p *Platform) GamePeer(sessionKey string) (int64, bool) {
+	gid, ok := groupIDFromSessionKey(sessionKey)
+	if !ok {
+		return 0, false
+	}
+	return p.gamePeer(gid)
 }
 
 func (p *Platform) isAllowed(userID int64) bool {

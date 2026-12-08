@@ -21,27 +21,46 @@ func writeFile(t *testing.T, path, body string) {
 func TestPromptsLayering(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "core.md"), "CORE")
+	writeFile(t, filepath.Join(dir, "private.md"), "PRIVATE")
 	writeFile(t, filepath.Join(dir, "groups", "100.md"), "GROUP")
+	writeFile(t, filepath.Join(dir, "modes", "dictator.md"), "MODE")
 	writeFile(t, filepath.Join(dir, "personas", "大肥鱼.md"), "PERSONA")
 
 	p, err := LoadPrompts(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := p.System("100", "大肥鱼")
+	got := p.System("100", "大肥鱼", []string{"dictator"})
 	if !strings.HasPrefix(got, "CORE") {
 		t.Errorf("core must come first: %q", got)
 	}
 	if strings.Index(got, "GROUP") < strings.Index(got, "CORE") {
 		t.Errorf("group must follow core: %q", got)
 	}
-	if strings.Index(got, "PERSONA") < strings.Index(got, "GROUP") {
-		t.Errorf("persona must follow group: %q", got)
+	if strings.Index(got, "MODE") < strings.Index(got, "GROUP") {
+		t.Errorf("mode must follow group: %q", got)
+	}
+	if strings.Index(got, "PERSONA") < strings.Index(got, "MODE") {
+		t.Errorf("persona must follow mode: %q", got)
+	}
+	if strings.Contains(got, "当前状态") {
+		t.Errorf("volatile state must stay out of the system prompt: %q", got)
+	}
+
+	// Private chats get their own context block instead of a group block.
+	priv := p.System("private", "大肥鱼", nil)
+	if !strings.Contains(priv, "PRIVATE") || strings.Contains(priv, "GROUP") {
+		t.Errorf("private context = %q", priv)
 	}
 
 	// A new session with another persona shares the same prefix bytes up to the
 	// persona block.
-	other := p.System("100", "猫娘")
+	writeFile(t, filepath.Join(dir, "personas", "猫娘.md"), "PERSONA2")
+	p, err = LoadPrompts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := p.System("100", "猫娘", []string{"dictator"})
 	prefix := got[:strings.Index(got, "## 当前人设")]
 	if !strings.HasPrefix(other, prefix) {
 		t.Error("shared prefix changed between personas")

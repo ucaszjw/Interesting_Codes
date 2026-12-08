@@ -22,16 +22,26 @@ type Compressor struct {
 
 // Maybe compresses sess in place and reports whether anything changed.
 func (c *Compressor) Maybe(ctx context.Context, sess *Session) (bool, error) {
+	return c.compact(ctx, sess, false)
+}
+
+// Force compresses now regardless of the token budget. /compress uses it.
+func (c *Compressor) Force(ctx context.Context, sess *Session) (bool, error) {
+	return c.compact(ctx, sess, true)
+}
+
+func (c *Compressor) compact(ctx context.Context, sess *Session, force bool) (bool, error) {
 	if c == nil || c.Summarizer == nil || len(sess.Messages) <= c.KeepRecent {
 		return false, nil
 	}
-
-	tokens := sess.LastPromptTokens
-	if tokens == 0 {
-		tokens = estimateSessionTokens(sess)
-	}
-	if c.MaxTokens > 0 && tokens <= c.MaxTokens {
-		return false, nil
+	if !force {
+		tokens := sess.LastPromptTokens
+		if tokens == 0 {
+			tokens = estimateSessionTokens(sess)
+		}
+		if c.MaxTokens > 0 && tokens <= c.MaxTokens {
+			return false, nil
+		}
 	}
 
 	keep := c.KeepRecent

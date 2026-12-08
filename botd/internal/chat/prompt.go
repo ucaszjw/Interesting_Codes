@@ -8,20 +8,25 @@ import (
 	"strings"
 )
 
-// Prompts loads the layered system prompt: shared core, optional per-group
-// context, and one persona. Order matters for provider prefix caching, so the
-// most-shared content always comes first.
+// Prompts loads the layered system prompt: shared core, a private/group
+// context, optional modes, one persona and a dynamic state tail. Order matters
+// for provider prefix caching, so the most-shared content always comes first
+// and the per-message state stays last.
 type Prompts struct {
 	Dir      string
 	Core     string
+	Private  string
 	Groups   map[string]string
+	Modes    map[string]string
 	Personas map[string]string
 }
 
-// LoadPrompts reads prompts/core.md, prompts/groups/<id>.md and
-// prompts/personas/<name>.md (all optional except core).
+// LoadPrompts reads prompts/core.md, private.md, groups/<id>.md, modes/<name>.md
+// and personas/<name>.md (all optional except core).
 func LoadPrompts(dir string) (*Prompts, error) {
-	p := &Prompts{Dir: dir, Groups: map[string]string{}, Personas: map[string]string{}}
+	p := &Prompts{Dir: dir,
+		Groups: map[string]string{}, Modes: map[string]string{},
+		Personas: map[string]string{}}
 
 	core, err := os.ReadFile(filepath.Join(dir, "core.md"))
 	if err != nil {
@@ -29,7 +34,11 @@ func LoadPrompts(dir string) (*Prompts, error) {
 	}
 	p.Core = strings.TrimSpace(string(core))
 
-	for _, kind := range []string{"groups", "personas"} {
+	if body, err := os.ReadFile(filepath.Join(dir, "private.md")); err == nil {
+		p.Private = strings.TrimSpace(string(body))
+	}
+
+	for _, kind := range []string{"groups", "modes", "personas"} {
 		entries, err := os.ReadDir(filepath.Join(dir, kind))
 		if err != nil {
 			continue
@@ -43,9 +52,12 @@ func LoadPrompts(dir string) (*Prompts, error) {
 				return nil, fmt.Errorf("prompts: read %s/%s: %w", kind, e.Name(), err)
 			}
 			name := strings.TrimSuffix(e.Name(), ".md")
-			if kind == "groups" {
+			switch kind {
+			case "groups":
 				p.Groups[name] = strings.TrimSpace(string(body))
-			} else {
+			case "modes":
+				p.Modes[name] = strings.TrimSpace(string(body))
+			default:
 				p.Personas[name] = strings.TrimSpace(string(body))
 			}
 		}
@@ -63,15 +75,29 @@ func (p *Prompts) PersonaNames() []string {
 	return names
 }
 
-// System assembles the system prompt for one session. The core block stays
-// byte-identical across sessions so it can stay in the provider's prefix cache;
-// only the tail varies with group and persona.
-func (p *Prompts) System(groupKey, persona string) string {
+// System assembles the system prompt for one session. Everything here is stable
+// for the whole session (mode switches start a new session), so it stays
+// byte-identical across turns and rides the provider's prefix cache; volatile
+// state such as the clock travels with the current user message instead.
+func (p *Prompts) System(groupKey, persona string, modes []string) string {
 	var b strings.Builder
 	b.WriteString(p.Core)
-	if g := p.Groups[groupKey]; g != "" {
+	if groupKey == "private" {
+		if p.Private != "" {
+			b.WriteString("\n\n## 私聊设定\n\n")
+			b.WriteString(p.Private)
+		}
+	} else if g := p.Groups[groupKey]; g != "" {
 		b.WriteString("\n\n## 本群补充设定\n\n")
 		b.WriteString(g)
+	}
+	for _, m := range modes {
+		body := p.Modes[m]
+		if body == "" {
+			continue
+		}
+		b.WriteString("\n\n## 当前模式：" + m + "\n\n")
+		b.WriteString(body)
 	}
 	if persona != "" {
 		body := p.Personas[persona]
