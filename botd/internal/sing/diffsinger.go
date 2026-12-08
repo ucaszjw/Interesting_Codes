@@ -50,14 +50,16 @@ func midiName(midi int) string {
 	return fmt.Sprintf("%s%d", noteNames[((midi%12)+12)%12], midi/12-1)
 }
 
-// providerEnv turns the configured provider list into an env slice for the
-// worker. Empty means "leave the worker default" (CPU on this machine).
-func providerEnv(providers string) []string {
-	providers = strings.TrimSpace(providers)
-	if providers == "" {
-		return nil
+// workerEnv builds the environment for the Python worker. PYTHONUTF8 makes
+// Python read the UTF-8 model config and the UTF-8 JSON on stdin as UTF-8;
+// without it Windows falls back to the ANSI code page and the worker dies
+// before rendering anything.
+func workerEnv(providers string) []string {
+	env := append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
+	if providers = strings.TrimSpace(providers); providers != "" {
+		env = append(env, "DS_PROVIDERS="+providers)
 	}
-	return append(os.Environ(), "DS_PROVIDERS="+providers)
+	return env
 }
 
 // BuildDiffSingerRequest turns a song into the three strings the model wants:
@@ -232,9 +234,7 @@ func (d *DiffSinger) renderChunk(ctx context.Context, s Song, out string) error 
 	}
 	cmd := exec.CommandContext(ctx, d.Python, d.Script)
 	cmd.Dir = d.WorkDir
-	if env := providerEnv(d.Providers); env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = workerEnv(d.Providers)
 	cmd.Stdin = bytes.NewReader(body)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -20,7 +20,7 @@ REAL_STDOUT = sys.stdout
 
 
 def main():
-    req = json.load(sys.stdin)
+    req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     with contextlib.redirect_stdout(sys.stderr):
         set_hparams(os.path.join(os.getcwd(), "model", "config.yaml"))
         if req.get("steps"):

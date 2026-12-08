@@ -4,3 +4,4 @@ logs/
 /botd
 .botd.new
 .gocache*/
+.ssh/

@@ -357,18 +357,26 @@ func TestAddSongDisambiguatesWithArtist(t *testing.T) {
 	}
 }
 
-func TestProviderEnv(t *testing.T) {
-	if got := providerEnv("  "); got != nil {
-		t.Fatalf("empty providers = %v, want nil", got)
+func TestWorkerEnv(t *testing.T) {
+	has := func(env []string, kv string) bool {
+		for _, got := range env {
+			if got == kv {
+				return true
+			}
+		}
+		return false
 	}
-	env := providerEnv("CUDAExecutionProvider")
-	found := false
+	env := workerEnv("  ")
+	if !has(env, "PYTHONUTF8=1") || !has(env, "PYTHONIOENCODING=utf-8") {
+		t.Fatalf("utf-8 env missing in %v", env)
+	}
 	for _, kv := range env {
-		if kv == "DS_PROVIDERS=CUDAExecutionProvider" {
-			found = true
+		if strings.HasPrefix(kv, "DS_PROVIDERS=") {
+			t.Fatalf("unexpected provider in %v", env)
 		}
 	}
-	if !found {
+	env = workerEnv("DmlExecutionProvider")
+	if !has(env, "DS_PROVIDERS=DmlExecutionProvider") {
 		t.Fatalf("provider env missing in %v", env)
 	}
 }
