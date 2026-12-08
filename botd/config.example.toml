@@ -83,10 +83,14 @@ max_seconds = 0  # 0 = no length cap
 cooldown_seconds = 60
 # backend = "diffsinger" 时使用
 diffsinger_dir = "data/diffsinger/onnx-infer"
+# Windows 上是 data\diffsinger\venv\Scripts\python.exe
 diffsinger_python = "data/diffsinger/venv/bin/python"
 diffsinger_steps = 100
+# ONNX Runtime 执行后端，留空 = CPU。Windows + NVIDIA 可用 CUDAExecutionProvider（需 onnxruntime-gpu），
+# 不想装 CUDA 就用 DmlExecutionProvider（onnxruntime-directml）。多个用逗号分隔，如 CUDAExecutionProvider,CPUExecutionProvider
+diffsinger_providers = ""
 # 本地识谱（Dolce CLI）：简谱图片 -> MusicXML -> 曲库，留空则 omr_jianpu 不可用
-# 下载 https://github.com/lodebar2026/dolce/releases 的 dolce-cli-*-darwin-arm64.tar.gz，解压到 data/dolce/
+# 下载 https://github.com/lodebar2026/dolce/releases 的对应包（macOS: dolce-cli-*-darwin-arm64.tar.gz；Windows: dolce-cli-*-win32-x64.zip），解压到 data/dolce/
 dolce_bin = "data/dolce/dolce-cli-0.9.0-darwin-arm64/dolce"
 # 自定义曲库（加歌改这里，不用重启）
 song_file = "data/songs/songs.json"

@@ -356,3 +356,19 @@ func TestAddSongDisambiguatesWithArtist(t *testing.T) {
 		t.Fatalf("Find(label) = %+v, %v", s, ok)
 	}
 }
+
+func TestProviderEnv(t *testing.T) {
+	if got := providerEnv("  "); got != nil {
+		t.Fatalf("empty providers = %v, want nil", got)
+	}
+	env := providerEnv("CUDAExecutionProvider")
+	found := false
+	for _, kv := range env {
+		if kv == "DS_PROVIDERS=CUDAExecutionProvider" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("provider env missing in %v", env)
+	}
+}

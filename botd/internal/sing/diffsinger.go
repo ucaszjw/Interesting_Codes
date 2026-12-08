@@ -19,13 +19,14 @@ import (
 // song on CPU (roughly 20-30s for a 10s clip) and exits. Nothing stays
 // resident between songs, so the bot does not pay 700MB+ of memory while idle.
 type DiffSinger struct {
-	Python  string // path to the venv python
-	Script  string // path to diffsinger_worker.py
-	WorkDir string // directory holding model/ and infer.py
-	FFmpeg  string
-	Dir     string // cache directory
-	Steps   int
-	Timeout time.Duration
+	Python    string // path to the venv python
+	Script    string // path to diffsinger_worker.py
+	WorkDir   string // directory holding model/ and infer.py
+	FFmpeg    string
+	Dir       string // cache directory
+	Steps     int
+	Providers string // optional ONNX Runtime providers, e.g. CUDAExecutionProvider
+	Timeout   time.Duration
 }
 
 // diffRequest is the worker's stdin payload.
@@ -47,6 +48,16 @@ var noteNames = []string{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "
 
 func midiName(midi int) string {
 	return fmt.Sprintf("%s%d", noteNames[((midi%12)+12)%12], midi/12-1)
+}
+
+// providerEnv turns the configured provider list into an env slice for the
+// worker. Empty means "leave the worker default" (CPU on this machine).
+func providerEnv(providers string) []string {
+	providers = strings.TrimSpace(providers)
+	if providers == "" {
+		return nil
+	}
+	return append(os.Environ(), "DS_PROVIDERS="+providers)
 }
 
 // BuildDiffSingerRequest turns a song into the three strings the model wants:
@@ -221,6 +232,9 @@ func (d *DiffSinger) renderChunk(ctx context.Context, s Song, out string) error 
 	}
 	cmd := exec.CommandContext(ctx, d.Python, d.Script)
 	cmd.Dir = d.WorkDir
+	if env := providerEnv(d.Providers); env != nil {
+		cmd.Env = env
+	}
 	cmd.Stdin = bytes.NewReader(body)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

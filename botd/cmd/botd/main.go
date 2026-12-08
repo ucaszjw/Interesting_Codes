@@ -92,17 +92,18 @@ type Config struct {
 	} `toml:"stickers"`
 
 	Sing struct {
-		Enabled          bool   `toml:"enabled"`
-		Backend          string `toml:"backend"`
-		FFmpeg           string `toml:"ffmpeg"`
-		CacheDir         string `toml:"cache_dir"`
-		MaxSeconds       int    `toml:"max_seconds"`
-		CooldownSecs     int    `toml:"cooldown_seconds"`
-		SongFile         string `toml:"song_file"`
-		DiffSingerDir    string `toml:"diffsinger_dir"`
-		DiffSingerPython string `toml:"diffsinger_python"`
-		DiffSingerSteps  int    `toml:"diffsinger_steps"`
-		DolceBin         string `toml:"dolce_bin"`
+		Enabled             bool   `toml:"enabled"`
+		Backend             string `toml:"backend"`
+		FFmpeg              string `toml:"ffmpeg"`
+		CacheDir            string `toml:"cache_dir"`
+		MaxSeconds          int    `toml:"max_seconds"`
+		CooldownSecs        int    `toml:"cooldown_seconds"`
+		SongFile            string `toml:"song_file"`
+		DiffSingerDir       string `toml:"diffsinger_dir"`
+		DiffSingerPython    string `toml:"diffsinger_python"`
+		DiffSingerSteps     int    `toml:"diffsinger_steps"`
+		DiffSingerProviders string `toml:"diffsinger_providers"`
+		DolceBin            string `toml:"dolce_bin"`
 	} `toml:"sing"`
 
 	Health struct {
@@ -388,6 +389,7 @@ func main() {
 					b.singer = &sing.DiffSinger{
 						Python: py, Script: script, WorkDir: base,
 						FFmpeg: ffmpeg, Dir: dir, Steps: cfg.Sing.DiffSingerSteps,
+						Providers: cfg.Sing.DiffSingerProviders,
 					}
 					b.singFallback = ttsSinger
 					slog.Info("sing ready", "backend", "diffsinger", "dir", base, "cache", dir)
