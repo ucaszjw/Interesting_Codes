@@ -76,8 +76,9 @@ go build -trimpath -ldflags "-s -w" -o botd ./cmd/botd
 
 # 交叉编译 Windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o botd.exe ./cmd/botd
-# 或者直接用脚本
-./build-windows.ps1
+
+# Windows 上也可以直接跑构建脚本（会顺带复制 prompts 与示例配置）
+.\build-windows.ps1
 ```
 
 ### 4. 运行
