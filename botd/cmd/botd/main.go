@@ -346,10 +346,8 @@ func main() {
 			if dir == "" {
 				dir = filepath.Join("data", "songs")
 			}
+			// 0 means "no length cap"; long songs just take longer to render.
 			maxSeconds := float64(cfg.Sing.MaxSeconds)
-			if maxSeconds <= 0 {
-				maxSeconds = 30
-			}
 			songFile := strings.TrimSpace(cfg.Sing.SongFile)
 			if songFile == "" {
 				songFile = filepath.Join("data", "songs", "songs.json")
@@ -1364,7 +1362,7 @@ var helpEntries = []helpEntry{
 	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
 		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
 	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
-		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；长短都能生成（长的会久一点），群内 60 秒冷却，失败会回文字。"},
 	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
 		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
 	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",
@@ -1503,7 +1501,12 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 			b.singBusy = false
 			b.singMu.Unlock()
 		}()
-		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		// Long songs take longer: give roughly 3x realtime plus a fixed margin.
+		limit := 5 * time.Minute
+		if need := time.Duration(sing.Duration(song)*3)*time.Second + 3*time.Minute; need > limit {
+			limit = need
+		}
+		bg, cancel := context.WithTimeout(context.Background(), limit)
 		defer cancel()
 		audio, err := b.singer.Render(bg, song.Label())
 		fellBack := false

@@ -163,15 +163,11 @@ func ValidateSong(s Song) error {
 		}
 		started = true
 	}
-	if total := songSeconds(s); total > maxSongSeconds {
-		return fmt.Errorf("整首 %.1f 秒，超过 %d 秒上限", total, maxSongSeconds)
-	}
 	return nil
 }
 
-// maxSongSeconds caps the total length per song: longer songs would need many
-// render chunks and minutes of CPU.
-const maxSongSeconds = 60
+// Duration returns the total length of a song in seconds.
+func Duration(s Song) float64 { return songSeconds(s) }
 
 func songSeconds(s Song) float64 {
 	if s.BPM <= 0 {

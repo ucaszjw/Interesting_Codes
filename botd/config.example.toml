@@ -79,7 +79,7 @@ backend = "tts"
 # 留空则从 PATH 里找 ffmpeg
 ffmpeg = ""
 cache_dir = "data/songs"
-max_seconds = 30
+max_seconds = 0  # 0 = no length cap
 cooldown_seconds = 60
 # backend = "diffsinger" 时使用
 diffsinger_dir = "data/diffsinger/onnx-infer"

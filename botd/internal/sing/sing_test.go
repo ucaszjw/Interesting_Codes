@@ -233,13 +233,17 @@ func TestAddSongAppendsAndRejectsDuplicates(t *testing.T) {
 	if err := AddSong(path, Song{Name: "小星星", BPM: 100, Notes: song.Notes}); err == nil {
 		t.Fatal("built-in name should be rejected")
 	}
-	// Too long is rejected by the 60s budget.
-	long := Song{Name: "太长", BPM: 60, Notes: make([]Note, 61)}
+	// Length is no longer capped: long songs are accepted and just render in
+	// more chunks.
+	long := Song{Name: "很长", BPM: 60, Notes: make([]Note, 120)}
 	for i := range long.Notes {
 		long.Notes[i] = Note{MIDI: 60, Beats: 1, Lyric: "啊"}
 	}
-	if err := AddSong(path, long); err == nil || !strings.Contains(err.Error(), "上限") {
-		t.Fatalf("long err = %v", err)
+	if err := AddSong(path, long); err != nil {
+		t.Fatalf("long song should be accepted: %v", err)
+	}
+	if got := Duration(Song{BPM: 60, Notes: long.Notes}); got != 120 {
+		t.Fatalf("Duration = %v, want 120", got)
 	}
 }
 
