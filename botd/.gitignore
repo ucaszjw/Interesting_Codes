@@ -5,3 +5,5 @@ logs/
 .botd.new
 .gocache*/
 .ssh/
+start-hidden.vbs
+task-botd.xml
