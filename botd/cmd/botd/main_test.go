@@ -24,6 +24,7 @@ import (
 	"botd/internal/core"
 	"botd/internal/llm"
 	"botd/internal/media"
+	"botd/internal/sing"
 	"botd/internal/stickers"
 )
 
@@ -1393,5 +1394,123 @@ func TestSingRejectsNonAdmin(t *testing.T) {
 	b.handle(p, msg)
 	if got := p.messages()[len(p.messages())-1]; !strings.Contains(got, "只有管理员") {
 		t.Fatalf("reply = %q", got)
+	}
+}
+
+type fakeOMR struct {
+	xml []byte
+	err error
+}
+
+func (f fakeOMR) MusicXML(_ context.Context, imagePath string) ([]byte, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if _, err := os.Stat(imagePath); err != nil {
+		return nil, err
+	}
+	return f.xml, nil
+}
+
+const testOMRXML = `<?xml version="1.0"?>
+<score-partwise version="3.1">
+  <work><work-title>1=A4</work-title></work>
+  <part-list><score-part id="P1"><part-name>Melody</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>4</divisions></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration>
+        <lyric number="1"><text>梦</text></lyric></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration>
+        <lyric number="1"><text>中</text></lyric></note>
+    </measure>
+  </part>
+</score-partwise>`
+
+func TestOMRJianpuToolAddsSong(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+	b.dolce = fakeOMR{xml: []byte(testOMRXML)}
+
+	var img bytes.Buffer
+	src := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	src.Set(0, 0, color.RGBA{R: 255, A: 255})
+	if err := png.Encode(&img, src); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(img.Bytes())
+	}))
+	defer srv.Close()
+
+	args := `{"url":"` + srv.URL + `/score.png","title":"测试歌","bpm":65}`
+	out := b.runTool(context.Background(), llm.ToolCall{Name: "omr_jianpu", Arguments: args}, nil, nil, "qq:g:100", "1")
+	if !strings.Contains(out, "识谱完成") || !strings.Contains(out, "测试歌") {
+		t.Fatalf("out = %q", out)
+	}
+
+	data, err := os.ReadFile(b.songFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Songs []sing.Song `json:"songs"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Songs) != 1 || f.Songs[0].Name != "测试歌" || len(f.Songs[0].Notes) != 2 {
+		t.Fatalf("songs = %+v", f.Songs)
+	}
+	if got := f.Songs[0].Notes[0].MIDI; got != 69 {
+		t.Fatalf("first midi = %d, want 69 (1=A4)", got)
+	}
+	if got := f.Songs[0].BPM; got != 65 {
+		t.Fatalf("bpm = %v, want 65", got)
+	}
+}
+
+func TestOMRJianpuToolNeedsAdmin(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+	b.dolce = fakeOMR{xml: []byte(testOMRXML)}
+
+	out := b.runTool(context.Background(), llm.ToolCall{Name: "omr_jianpu", Arguments: `{"url":"http://example.com/a.png"}`}, nil, nil, "qq:g:100", "2")
+	if !strings.Contains(out, "只有管理员") {
+		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestOMRJianpuToolWithoutDolce(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+
+	out := b.runTool(context.Background(), llm.ToolCall{Name: "omr_jianpu", Arguments: `{"url":"http://example.com/a.png"}`}, nil, nil, "qq:g:100", "1")
+	if !strings.Contains(out, "识谱工具没配置") {
+		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestParseScoreHeader(t *testing.T) {
+	cases := []struct {
+		in  string
+		key string
+		bpm float64
+	}{
+		{"1=A ♩=65", "1=A", 65},
+		{"调号 1=G，速度 80", "1=G", 80},
+		{"1=C4 72", "1=C", 72},
+		{"1=Bb 96", "1=Bb", 96},
+		{"none", "", 0},
+	}
+	for _, c := range cases {
+		key, bpm := parseScoreHeader(c.in)
+		if key != c.key || bpm != c.bpm {
+			t.Fatalf("parseScoreHeader(%q) = (%q, %v), want (%q, %v)", c.in, key, bpm, c.key, c.bpm)
+		}
 	}
 }

@@ -102,6 +102,7 @@ type Config struct {
 		DiffSingerDir    string `toml:"diffsinger_dir"`
 		DiffSingerPython string `toml:"diffsinger_python"`
 		DiffSingerSteps  int    `toml:"diffsinger_steps"`
+		DolceBin         string `toml:"dolce_bin"`
 	} `toml:"sing"`
 
 	Health struct {
@@ -134,6 +135,11 @@ type songSinger interface {
 	Render(ctx context.Context, name string) ([]byte, error)
 }
 
+// omrTranscriber is Dolce (or a test double): score image -> MusicXML.
+type omrTranscriber interface {
+	MusicXML(ctx context.Context, imagePath string) ([]byte, error)
+}
+
 // healthMonitor is implemented by transports that can report whether the
 // underlying account is still online and can drop a stale socket.
 type healthMonitor interface {
@@ -163,6 +169,7 @@ type bot struct {
 	singer       songSinger
 	singFallback songSinger
 	songFile     string
+	dolce        omrTranscriber
 	singMu       sync.Mutex
 	singBusy     bool
 	singLast     map[string]time.Time
@@ -231,6 +238,18 @@ var toolDefs = []llm.Tool{
             "lyric":{"type":"string","description":"这个音唱的汉字；拖腔的后续音写 -"}
           },"required":["midi","beats","lyric"]}}
         },"required":["name","bpm","notes"]}`),
+	}},
+	{Type: "function", Function: llm.ToolFunction{
+		Name: "omr_jianpu",
+		Description: "用本地识谱引擎（Dolce）把一张简谱图片直接转成曲库条目（仅管理员）。" +
+			"比 read_image 准：自动下载、识别音高/时值/歌词、按谱面调号移调、写入曲库。点歌找谱时优先用它。" +
+			"只用于简谱（1234567）；五线谱请用 add_song。图片要清晰、最好是带歌词的简谱。",
+		Parameters: json.RawMessage(`{"type":"object","properties":{
+          "url":{"type":"string","description":"简谱图片的 http(s) 直链"},
+          "title":{"type":"string","description":"可选，歌名；不给就用谱面标题"},
+          "key":{"type":"string","description":"可选，谱面调号，如 1=A、1=G；不给就从图里认"},
+          "bpm":{"type":"number","description":"可选，速度；不给按 72"}
+        },"required":["url"]}`),
 	}},
 	{Type: "function", Function: llm.ToolFunction{
 		Name: "edit_image",
@@ -375,6 +394,18 @@ func main() {
 				}
 			} else {
 				slog.Info("sing ready", "backend", "tts", "ffmpeg", ffmpeg, "cache", dir)
+			}
+			if bin := strings.TrimSpace(cfg.Sing.DolceBin); bin != "" {
+				if abs, err := filepath.Abs(bin); err == nil {
+					bin = abs
+				}
+				d := &sing.Dolce{Bin: bin, Dir: filepath.Dir(bin), FFmpeg: ffmpeg, Timeout: 90 * time.Second}
+				if d.Enabled() {
+					b.dolce = d
+					slog.Info("omr ready", "bin", bin)
+				} else {
+					slog.Warn("omr: dolce binary not found", "path", bin)
+				}
 			}
 		}
 	}
@@ -958,6 +989,64 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		}
 		slog.Info("song added", "name", song.Name, "notes", len(song.Notes), "seconds", seconds)
 		return fmt.Sprintf("加好了：《%s》，%d 个音，约 %.1f 秒。现在可以 /sing %s 试", song.Name, len(song.Notes), seconds, song.Name)
+	case "omr_jianpu":
+		if !b.isAdmin(senderID) {
+			return "只有管理员能加歌"
+		}
+		if b.dolce == nil {
+			return "识谱工具没配置（config.toml [sing] dolce_bin）"
+		}
+		if strings.TrimSpace(b.songFile) == "" {
+			return "曲库文件没配置（config.toml [sing] song_file）"
+		}
+		var args struct {
+			URL   string  `json:"url"`
+			Title string  `json:"title"`
+			Key   string  `json:"key"`
+			BPM   float64 `json:"bpm"`
+		}
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || strings.TrimSpace(args.URL) == "" {
+			return "缺少 url"
+		}
+		_, data, err := b.images.Fetch(ctx, strings.TrimSpace(args.URL), "")
+		if err != nil {
+			return "下载简谱失败：" + err.Error()
+		}
+		path, cleanup, err := b.writeScoreImage(ctx, data)
+		if err != nil {
+			return "写临时图片失败：" + err.Error()
+		}
+		defer cleanup()
+		xmlData, err := b.dolce.MusicXML(ctx, path)
+		if err != nil {
+			return "识谱失败：" + err.Error()
+		}
+		key := strings.TrimSpace(args.Key)
+		bpm := args.BPM
+		if bpm <= 0 || key == "" {
+			if k, v := b.readScoreHeader(ctx, path); k != "" || v > 0 {
+				if key == "" {
+					key = k
+				}
+				if bpm <= 0 {
+					bpm = v
+				}
+			}
+		}
+		song, err := sing.ParseMusicXML(xmlData, sing.MusicXMLOptions{Name: args.Title, BPM: bpm, Key: key})
+		if err != nil {
+			return "识谱结果解析失败：" + err.Error()
+		}
+		if err := sing.AddSong(b.songFile, song); err != nil {
+			return "加歌失败：" + err.Error()
+		}
+		var seconds float64
+		for _, n := range song.Notes {
+			seconds += n.Beats * 60 / song.BPM
+		}
+		slog.Info("song omr", "name", song.Name, "notes", len(song.Notes), "seconds", seconds)
+		return fmt.Sprintf("识谱完成：《%s》，%d 个音，约 %.1f 秒。直接 /sing %s 试；音高不对就把调号告诉本鲸，我重新移调",
+			song.Name, len(song.Notes), seconds, song.Name)
 	case "edit_image":
 		var args struct {
 			Source  string    `json:"source"`
@@ -1271,7 +1360,7 @@ var helpEntries = []helpEntry{
 	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
 		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
 	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
-		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n曲库里没有的名字，会让 bot 去找简谱并加歌（只有管理员能加）。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；一首二三十秒，群内 60 秒冷却，失败会回文字。"},
 	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
 		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
 	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",
@@ -1362,10 +1451,9 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 	if !ok {
 		_ = p.Reply(ctx, msg.ReplyCtx, fmt.Sprintf("曲库里没有《%s》，我去找谱子，找到就加进曲库；找不到会直说。", arg))
 		msg.Content = fmt.Sprintf("我想点《%s》，但曲库里没有。帮我找这首歌的简谱加进去："+
-			"先 image_search「%s 简谱 歌词」找简谱图片，挑干净的歌词简谱，用 read_image 读成音符；"+
-			"六线谱、吉他谱、古筝谱、钢琴双手谱一律不读（伴奏/和弦混在一起，读出来是错的）；"+
-			"找不到图或图读不清，再用 web_search「%s 简谱」找能核对音高的文字谱。"+
-			"确认旋律后调用 add_song。找不到可靠谱子就直说找不到，不要编。", arg, arg, arg)
+			"先 image_search「%s 简谱 歌词」找干净的歌词简谱图片（六线谱、吉他谱、古筝谱、钢琴双手谱一律不要）；"+
+			"找到图直接用 omr_jianpu 识谱加进曲库，它比 read_image 准；只有 omr_jianpu 不可用或图太糊时，才用 read_image 读成音符再 add_song。"+
+			"找不到可靠谱子就直说找不到，不要编。", arg, arg)
 		return false
 	}
 
@@ -2106,4 +2194,116 @@ func parseInt(s string) (int, error) {
 	var n int
 	_, err := fmt.Sscanf(s, "%d", &n)
 	return n, err
+}
+
+
+// readScoreHeader reads the printed key ("1=A") and tempo ("♩=65") from the
+// top of a score image. OMR output has no tempo, and its key is always C.
+func (b *bot) readScoreHeader(ctx context.Context, imagePath string) (string, float64) {
+	ffmpeg := strings.TrimSpace(b.cfg.Sing.FFmpeg)
+	if ffmpeg == "" {
+		ffmpeg, _ = exec.LookPath("ffmpeg")
+	}
+	if ffmpeg == "" {
+		return "", 0
+	}
+	top := strings.TrimSuffix(imagePath, filepath.Ext(imagePath)) + "-head.jpg"
+	headCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(headCtx, ffmpeg, "-y", "-loglevel", "error", "-i", imagePath,
+		"-vf", "crop=iw:ih*0.25:0:0", "-frames:v", "1", top)
+	if err := cmd.Run(); err != nil {
+		return "", 0
+	}
+	defer os.Remove(top)
+	data, err := os.ReadFile(top)
+	if err != nil {
+		return "", 0
+	}
+	text, err := b.client.ReadImageText(headCtx, "image/jpeg", data,
+		"这是乐谱顶部。找出调号（形如 1=A、1=G）和速度（形如 ♩=65）。只回答「1=X N」这样一行，找不到就回答 none。")
+	if err != nil {
+		return "", 0
+	}
+	return parseScoreHeader(text)
+}
+
+func parseScoreHeader(text string) (string, float64) {
+	key := ""
+	if m := regexp.MustCompile(`(?i)1\s*[=＝]\s*([A-G][#♯b♭]?)`).FindStringSubmatch(text); m != nil {
+		acc := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(m[1][1:]), "♭", "b"), "♯", "#")
+		key = "1=" + strings.ToUpper(m[1][:1]) + acc
+	}
+	bpm := 0
+	if m := regexp.MustCompile(`(?:♩|q|BPM)\s*[=＝]?\s*([4-9][0-9]|1[0-9]{2}|2[0-4][0-9])`).FindStringSubmatch(strings.ToUpper(text)); m != nil {
+		bpm, _ = strconv.Atoi(m[1])
+	} else if m := regexp.MustCompile(`\b([4-9][0-9]|1[0-9]{2}|2[0-4][0-9])\b`).FindStringSubmatch(text); m != nil {
+		bpm, _ = strconv.Atoi(m[1])
+	}
+	return key, float64(bpm)
+}
+
+// writeScoreImage stores a downloaded score image in a temp file that Dolce
+// can read, converting GIF (unsupported by Dolce) to its first frame.
+func (b *bot) writeScoreImage(ctx context.Context, data []byte) (string, func(), error) {
+	dir := filepath.Dir(b.songFile)
+	if strings.TrimSpace(dir) == "" {
+		dir = "."
+	}
+	ext := imageExt(data)
+	if ext == "" {
+		ext = ".png"
+	}
+	f, err := os.CreateTemp(dir, "omr-*"+ext)
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", nil, err
+	}
+	if ext != ".gif" {
+		return name, func() { os.Remove(name) }, nil
+	}
+	ffmpeg := strings.TrimSpace(b.cfg.Sing.FFmpeg)
+	if ffmpeg == "" {
+		ffmpeg, _ = exec.LookPath("ffmpeg")
+	}
+	if ffmpeg == "" {
+		os.Remove(name)
+		return "", nil, fmt.Errorf("GIF 简谱需要 ffmpeg 转成 PNG")
+	}
+	png := strings.TrimSuffix(name, ".gif") + ".png"
+	cmd := exec.CommandContext(ctx, ffmpeg, "-y", "-loglevel", "error", "-i", name, "-frames:v", "1", png)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		os.Remove(name)
+		return "", nil, fmt.Errorf("GIF 转 PNG 失败：%v：%s", err, truncateRunes(string(out), 120))
+	}
+	return png, func() { os.Remove(name); os.Remove(png) }, nil
+}
+
+// imageExt sniffs the most common image formats so the temp file has a suffix
+// Dolce recognizes.
+func imageExt(data []byte) string {
+	switch {
+	case len(data) > 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G':
+		return ".png"
+	case len(data) > 3 && data[0] == 0xFF && data[1] == 0xD8:
+		return ".jpg"
+	case len(data) > 6 && string(data[:3]) == "GIF":
+		return ".gif"
+	case len(data) > 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
+		return ".webp"
+	case len(data) > 2 && data[0] == 'B' && data[1] == 'M':
+		return ".bmp"
+	case len(data) > 4 && (string(data[:4]) == "II*\x00" || string(data[:4]) == "MM\x00*"):
+		return ".tif"
+	}
+	return ""
 }
