@@ -287,7 +287,7 @@ func TestValidateSongMelisma(t *testing.T) {
 		t.Fatalf("melisma chain should validate: %v", err)
 	}
 	two := Song{Name: "坏谱2", BPM: 100, Notes: []Note{{MIDI: 60, Beats: 1, Lyric: "梦中"}}}
-	if err := ValidateSong(two); err == nil || !strings.Contains(err.Error(), "单个字") {
+	if err := ValidateSong(two); err == nil || !strings.Contains(err.Error(), "单个汉字") {
 		t.Fatalf("two-rune err = %v", err)
 	}
 }

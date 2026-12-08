@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // MusicXMLOptions controls how an OMR-generated MusicXML file becomes a Song.
@@ -141,7 +142,12 @@ func ParseMusicXML(data []byte, opts MusicXMLOptions) (Song, error) {
 			}
 			lyric := lyricOf(n)
 			if lyric == "" {
-				continue // intro notes without words cannot be sung
+				// Intro notes and OCR fragments (e.g. stray Latin letters) have
+				// no singable syllable: hold the previous one instead.
+				if last >= 0 && notes[last].Beats+beats <= 16 {
+					notes[last].Beats += beats
+				}
+				continue
 			}
 			notes = append(notes, Note{MIDI: midi, Beats: beats, Lyric: lyric})
 			last = len(notes) - 1
@@ -270,8 +276,12 @@ func cleanLyric(s string) string {
 	case "-", "—", "–", "－":
 		return "-"
 	}
-	runes := []rune(s)
-	return string(runes[0])
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return string(r)
+		}
+	}
+	return ""
 }
 
 func hasTie(n xmlNote, kind string) bool {

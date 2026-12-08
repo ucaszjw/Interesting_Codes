@@ -78,3 +78,31 @@ func TestParseMusicXMLRejectsJunk(t *testing.T) {
 		t.Fatal("expected an error for invalid XML")
 	}
 }
+
+func TestParseMusicXMLMergesSingletonNonHanLyrics(t *testing.T) {
+	xml := `<score-partwise version="4.0">
+  <work><work-title>1=A4</work-title></work>
+  <part-list><score-part id="P1"><part-name>V</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions></attributes>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>1</duration><lyric><text>梦</text></lyric></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>1</duration><lyric><text>D</text></lyric></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><lyric><text>中</text></lyric></note>
+    </measure>
+  </part>
+</score-partwise>`
+	song, err := ParseMusicXML([]byte(xml), MusicXMLOptions{Name: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(song.Notes) != 2 {
+		t.Fatalf("notes = %d, want 2", len(song.Notes))
+	}
+	if song.Notes[0].Lyric != "梦" || song.Notes[0].Beats != 2 {
+		t.Fatalf("first note = %+v, want lyric 梦 beats 2", song.Notes[0])
+	}
+	if song.Notes[1].Lyric != "中" {
+		t.Fatalf("second note lyric = %q, want 中", song.Notes[1].Lyric)
+	}
+}

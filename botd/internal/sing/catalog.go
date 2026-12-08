@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -155,7 +156,10 @@ func ValidateSong(s Song) error {
 			continue
 		}
 		if utf8.RuneCountInString(lyric) != 1 {
-			return fmt.Errorf("第 %d 个音的 lyric 只能是单个字（拖腔写 -）", j+1)
+			return fmt.Errorf("第 %d 个音的 lyric 只能是单个汉字（拖腔写 -）", j+1)
+		}
+		if r, _ := utf8.DecodeRuneInString(lyric); !unicode.Is(unicode.Han, r) {
+			return fmt.Errorf("第 %d 个音的 lyric 必须是汉字（现在是 %q）", j+1, lyric)
 		}
 		started = true
 	}

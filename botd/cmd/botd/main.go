@@ -2196,7 +2196,6 @@ func parseInt(s string) (int, error) {
 	return n, err
 }
 
-
 // readScoreHeader reads the printed key ("1=A") and tempo ("♩=65") from the
 // top of a score image. OMR output has no tempo, and its key is always C.
 func (b *bot) readScoreHeader(ctx context.Context, imagePath string) (string, float64) {
