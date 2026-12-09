@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,13 +143,6 @@ func (d *DiffSinger) Render(ctx context.Context, name string) ([]byte, error) {
 	if abs, err := filepath.Abs(d.WorkDir); err == nil {
 		d.WorkDir = abs
 	}
-	timeout := d.Timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	tmp, err := os.MkdirTemp(dir, "dsrender-")
 	if err != nil {
 		return nil, err
@@ -225,8 +219,18 @@ func splitForChunks(s Song, maxSeconds float64) []Song {
 	return chunks
 }
 
-// renderChunk renders one short chunk to out.
+// renderChunk renders one short chunk to out. Each chunk gets its own timeout,
+// since a long song is several chunks and a whole-song cap would kill healthy
+// renders on slower execution providers (e.g. DirectML).
 func (d *DiffSinger) renderChunk(ctx context.Context, s Song, out string) error {
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	slog.Info("sing: chunk start", "notes", len(s.Notes), "timeout", timeout, "providers", d.Providers)
 	lyrics, notes, durations := BuildDiffSingerRequest(s)
 	body, err := json.Marshal(diffRequest{Lyrics: lyrics, Notes: notes, Durations: durations, Out: out, Steps: d.Steps})
 	if err != nil {
@@ -239,13 +243,17 @@ func (d *DiffSinger) renderChunk(ctx context.Context, s Song, out string) error 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	started := time.Now()
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if len(msg) > 300 {
 			msg = msg[len(msg)-300:]
 		}
-		return fmt.Errorf("diffsinger 进程失败：%v %s", err, msg)
+		dbg := filepath.Join(d.Dir, "debug-sing.log")
+		_ = os.WriteFile(dbg, []byte(fmt.Sprintf("err=%v\nelapsed=%s\nproviders=%q steps=%d\nrequest=%s\nenv=%q\nstdout=%q\nstderr=%q\n", err, time.Since(started).Round(time.Second), d.Providers, d.Steps, body, cmd.Env, stdout.String(), stderr.String())), 0o644)
+		return fmt.Errorf("diffsinger 进程失败（%s）：%v %s", time.Since(started).Round(time.Second), err, msg)
 	}
+	slog.Info("sing: chunk done", "notes", len(s.Notes), "elapsed", time.Since(started).Round(time.Second))
 	var resp diffResponse
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil || !resp.OK {
 		return fmt.Errorf("diffsinger 返回异常：%s", strings.TrimSpace(stdout.String()))

@@ -392,7 +392,7 @@ func main() {
 						Providers: cfg.Sing.DiffSingerProviders,
 					}
 					b.singFallback = ttsSinger
-					slog.Info("sing ready", "backend", "diffsinger", "dir", base, "cache", dir)
+					slog.Info("sing ready", "backend", "diffsinger", "dir", base, "cache", dir, "steps", cfg.Sing.DiffSingerSteps, "providers", cfg.Sing.DiffSingerProviders)
 				}
 			} else {
 				slog.Info("sing ready", "backend", "tts", "ffmpeg", ffmpeg, "cache", dir)
@@ -1503,13 +1503,15 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 			b.singBusy = false
 			b.singMu.Unlock()
 		}()
-		// Long songs take longer: give roughly 3x realtime plus a fixed margin.
-		limit := 5 * time.Minute
-		if need := time.Duration(sing.Duration(song)*3)*time.Second + 3*time.Minute; need > limit {
+		// Long songs take longer: chunks render sequentially, and slower
+		// execution providers (e.g. DirectML) need more headroom.
+		limit := 10 * time.Minute
+		if need := time.Duration(sing.Duration(song)*4)*time.Second + 5*time.Minute; need > limit {
 			limit = need
 		}
 		bg, cancel := context.WithTimeout(context.Background(), limit)
 		defer cancel()
+		slog.Info("sing: rendering", "song", song.Label(), "seconds", sing.Duration(song), "limit", limit)
 		audio, err := b.singer.Render(bg, song.Label())
 		fellBack := false
 		if err != nil && b.singFallback != nil {
@@ -1538,6 +1540,7 @@ func (b *bot) handleSing(ctx context.Context, p core.Platform, msg *core.Message
 		b.singMu.Lock()
 		b.singLast[sessionKey] = time.Now()
 		b.singMu.Unlock()
+		slog.Info("sing: sent", "song", song.Label())
 	}()
 	return true
 }

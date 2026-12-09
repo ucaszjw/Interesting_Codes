@@ -213,6 +213,24 @@ group_id = 123456789
 
 渲染是“一次性子进程”：唱歌时起进程、结束即退，空闲不占内存。长歌会按 9.5 秒自动分块再拼接（模型位置编码上限约 10.6 秒）；每多一块首次渲染多约 20 秒，缓存后秒回。
 
+**已知坑**：原版 `infer.py` 用 `librosa.note_to_midi` 转换音名，librosa 的惰性导入会拉起 numba 的磁盘缓存，在 Windows 上以子进程方式被 botd 拉起时会卡死（`preprocess_input` 里无限等待，3 分钟超时）。把该调用换成本地小函数并删掉 `import librosa` 即可：
+
+```python
+_NOTE_SEMITONES = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+
+def _note_to_midi(name):
+    import re as _re
+    m = _re.fullmatch(r'([A-Ga-g])([#b]?)(-?\d+)', name.strip())
+    if not m:
+        raise ValueError('bad note name: ' + name)
+    midi = _NOTE_SEMITONES[m.group(1).upper()]
+    if m.group(2) == '#':
+        midi += 1
+    elif m.group(2) == 'b':
+        midi -= 1
+    return (int(m.group(3)) + 1) * 12 + midi
+```
+
 ### 简谱识谱（Dolce）
 
 `omr_jianpu` 工具会调用本地 Dolce CLI，把简谱图片转成 MusicXML 再解析成曲库条目；`[sing] dolce_bin` 指向 Dolce 可执行文件。适合“找到一张简谱图但没有 MIDI”的场景。
