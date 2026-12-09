@@ -99,3 +99,9 @@ song_file = "data/songs/songs.json"
 # 关掉就设 disabled = true
 # 定时问 NapCat 账号是否还在线；QQ 被踢或 WS 假死时发桌面通知并重连
 interval_seconds = 60
+# 掉线时尝试自愈（目前只在 Windows 实现）：先 docker start 容器，
+# 失败再拉起 Docker Desktop，桌面通知在 macOS/Windows 都可用
+auto_heal = false
+napcat_container = "napcat"
+# Windows 上 Docker Desktop 的 exe 完整路径（per-user 安装时通常在 LOCALAPPDATA 下）
+docker_desktop_path = ""

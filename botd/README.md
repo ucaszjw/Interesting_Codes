@@ -124,7 +124,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o b
 | | `ffmpeg` / `cache_dir` / `max_seconds` / `cooldown_seconds` | 路径、缓存、时长上限（0=不限）、点歌冷却 |
 | | `diffsinger_dir` / `diffsinger_python` / `diffsinger_steps` / `diffsinger_providers` | DiffSinger 后端 |
 | | `dolce_bin` / `song_file` | 识谱 CLI、曲库 JSON |
-| `[health]` | `interval_seconds` / `disabled` | 账号健康检查 |
+| `[health]` | `interval_seconds` / `disabled` / `auto_heal` / `napcat_container` / `docker_desktop_path` | 账号健康检查与容器自愈 |
 
 `[[cron]]` 可写多条：
 
@@ -253,6 +253,7 @@ go test ./internal/qq -run TestName -v
 - `config.toml`、`data/`、`logs/`、`.ssh/` 都已 gitignore；不要把 token、API key 提交进仓库。
 - NapCat 的 OneBot WS 建议只监听本机或私网；如果暴露到公网，务必设置 token。
 - Linux 可用 systemd，macOS 用 launchd，Windows 用计划任务（隐藏窗口启动）。
+- 健康检查：botd 每 `interval_seconds`（默认 60）调一次 `get_status`；连续失败或 QQ 掉线时发桌面通知并重连 WS。`auto_heal = true`（仅 Windows）会在 NapCat 不可达时先 `docker start <napcat_container>`，Docker 引擎也不在时用 `docker_desktop_path` 拉起 Docker Desktop；两次自愈至少间隔 2 分钟。通知走 macOS `osascript` / Windows 气泡。
 - 想换机器时，需要带走：`config.toml`、`prompts/`、`data/sessions`、`data/songs`、`data/stickers`、`data/qq`（状态）、`data/mood.json`，以及 DiffSinger 模型目录。
 
 ## 已知限制

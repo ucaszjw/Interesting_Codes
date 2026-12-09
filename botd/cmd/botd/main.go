@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,8 +106,11 @@ type Config struct {
 	} `toml:"sing"`
 
 	Health struct {
-		Disabled        bool `toml:"disabled"`
-		IntervalSeconds int  `toml:"interval_seconds"`
+		Disabled        bool   `toml:"disabled"`
+		IntervalSeconds int    `toml:"interval_seconds"`
+		AutoHeal        bool   `toml:"auto_heal"`
+		NapCatContainer string `toml:"napcat_container"`
+		DockerDesktop   string `toml:"docker_desktop_path"`
 	} `toml:"health"`
 
 	Cron []CronJob `toml:"cron"`
@@ -518,6 +520,15 @@ func (b *bot) watchHealth(p core.Platform) {
 	}
 	failures := 0
 	offline := false
+	var lastHeal time.Time
+	heal := func(reason string) {
+		if !b.cfg.Health.AutoHeal || time.Since(lastHeal) < 2*time.Minute {
+			return
+		}
+		lastHeal = time.Now()
+		slog.Info("botd: auto-heal", "reason", reason)
+		b.healNapCat()
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -528,6 +539,7 @@ func (b *bot) watchHealth(p core.Platform) {
 			if failures == 2 {
 				b.notify("health-dead", "botd: 连不上 NapCat", err.Error())
 				hm.ForceReconnect()
+				heal("napcat-unreachable")
 			}
 			continue
 		case !online:
@@ -535,6 +547,7 @@ func (b *bot) watchHealth(p core.Platform) {
 			if !offline {
 				offline = true
 				b.notify("health-offline", "botd: QQ 掉线了", "QQ 不在线，需要重新登录 NapCat WebUi。")
+				heal("qq-offline")
 			}
 			continue
 		}
@@ -563,11 +576,7 @@ func (b *bot) notify(key, title, message string) {
 	b.notifyMu.Unlock()
 
 	slog.Warn("botd: notification", "title", title, "message", message)
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	script := fmt.Sprintf("display notification %q with title %q", message, title)
-	if err := exec.Command("osascript", "-e", script).Run(); err != nil {
+	if err := notifyDesktop(title, message); err != nil {
 		slog.Warn("botd: notification failed", "error", err)
 	}
 }
