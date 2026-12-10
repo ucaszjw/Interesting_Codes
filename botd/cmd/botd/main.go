@@ -231,7 +231,7 @@ var toolDefs = []llm.Tool{
 	}},
 	{Type: "function", Function: llm.ToolFunction{
 		Name: "add_song",
-		Description: "把一首歌加进 /sing 曲库（仅管理员）。只在用户明确要求加歌、且旋律有可靠来源时调用：" +
+		Description: "把一首歌加进 /sing 曲库。只在用户明确要求加歌、且旋律有可靠来源时调用：" +
 			"用户给了简谱/MIDI，或你用 web_search 查到了可核对的简谱。查不到或拿不准就不要编，直接说不会。" +
 			"每个音对应一个歌词字；一个字拖多个音（拖腔）时，后续音也各写一个音符、lyric 写 \"-\" 表示延续上一个字。",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
@@ -248,7 +248,7 @@ var toolDefs = []llm.Tool{
 	}},
 	{Type: "function", Function: llm.ToolFunction{
 		Name: "omr_jianpu",
-		Description: "用本地识谱引擎（Dolce）把一张简谱图片直接转成曲库条目（仅管理员）。" +
+		Description: "用本地识谱引擎（Dolce）把一张简谱图片直接转成曲库条目。" +
 			"比 read_image 准：自动下载、识别音高/时值/歌词、按谱面调号移调、写入曲库。点歌找谱时优先用它。" +
 			"只用于简谱（1234567）；五线谱请用 add_song。图片要清晰、最好是带歌词的简谱。",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
@@ -1423,7 +1423,7 @@ var helpEntries = []helpEntry{
 	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
 		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
 	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
-		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 SoulX/DiffSinger 后端时是真正的歌声合成（SoulX 按谱面音高唱，DiffSinger 走 ONNX），没有就退化成逐字变调念唱；长短都能生成（长的会久一点），群内 60 秒冷却，失败会回文字。"},
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库，识别不了再退回读图/文字谱。\n有 SoulX/DiffSinger 后端时是真正的歌声合成（SoulX 按谱面音高唱，DiffSinger 走 ONNX），没有就退化成逐字变调念唱；长短都能生成（长的会久一点），群内 60 秒冷却，失败会回文字。"},
 	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
 		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
 	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",
