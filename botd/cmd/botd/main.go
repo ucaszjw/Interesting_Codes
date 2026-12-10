@@ -1080,6 +1080,13 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		if err != nil {
 			return "识谱结果解析失败：" + err.Error()
 		}
+		autoShift := 0
+		if song.Transpose == 0 {
+			if t := sanityTranspose(song); t != 0 {
+				song.Transpose = t
+				autoShift = t
+			}
+		}
 		if err := sing.AddSong(b.songFile, song); err != nil {
 			return "加歌失败：" + err.Error()
 		}
@@ -1097,8 +1104,12 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		if len(midis) > 0 {
 			median = sing.MIDIName(midis[len(midis)/2])
 		}
-		return fmt.Sprintf("识谱完成：《%s》，%d 个音，约 %.1f 秒，中位音高 %s，transpose %d。直接 /sing %s 试；音高不对就调 transpose（男声谱常填 -12）",
-			song.Name, len(song.Notes), seconds, median, song.Transpose, song.Name)
+		auto := ""
+		if autoShift != 0 {
+			auto = fmt.Sprintf("（最高音越界，已自动移调 %+d）", autoShift)
+		}
+		return fmt.Sprintf("识谱完成：《%s》，%d 个音，约 %.1f 秒，中位音高 %s，最高 %s，transpose %d%s。直接 /sing %s 试；音高不对就调 transpose（男声谱常填 -12）",
+			song.Name, len(song.Notes), seconds, median, sing.MIDIName(midis[len(midis)-1]), song.Transpose, auto, song.Name)
 	case "edit_image":
 		var args struct {
 			Source  string    `json:"source"`
@@ -2375,4 +2386,22 @@ func imageExt(data []byte) string {
 		return ".tif"
 	}
 	return ""
+}
+
+// sanityTranspose flags songbooks that are obviously written an octave high:
+// a pop vocal line peaking at or above C6 is out of range for the vast
+// majority of singers, so shift it back down. Returns 0 when plausible.
+func sanityTranspose(s sing.Song) int {
+	if len(s.Notes) == 0 {
+		return 0
+	}
+	midis := make([]int, 0, len(s.Notes))
+	for _, n := range s.Notes {
+		midis = append(midis, n.MIDI)
+	}
+	sort.Ints(midis)
+	if midis[len(midis)-1] >= 84 || midis[len(midis)/2] >= 76 {
+		return -12
+	}
+	return 0
 }

@@ -1588,3 +1588,25 @@ func TestOMRJianpuToolWithoutImage(t *testing.T) {
 		t.Fatalf("out = %q", out)
 	}
 }
+
+func TestSanityTranspose(t *testing.T) {
+	at := func(m ...int) sing.Song {
+		var s sing.Song
+		for _, x := range m {
+			s.Notes = append(s.Notes, sing.Note{MIDI: x, Beats: 1, Lyric: "啊"})
+		}
+		return s
+	}
+	if got := sanityTranspose(at(60, 67, 77)); got != 0 {
+		t.Fatalf("normal song shifted: %d", got)
+	}
+	if got := sanityTranspose(at(70, 82, 89)); got != -12 {
+		t.Fatalf("ceiling song: got %d want -12", got)
+	}
+	if got := sanityTranspose(at(76, 78, 80)); got != -12 {
+		t.Fatalf("high median: got %d want -12", got)
+	}
+	if got := sanityTranspose(sing.Song{}); got != 0 {
+		t.Fatalf("empty: %d", got)
+	}
+}
