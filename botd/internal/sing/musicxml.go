@@ -4,7 +4,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -59,7 +58,12 @@ type xmlNote struct {
 	Dur    int        `xml:"duration"`
 	Ties   []xmlTie   `xml:"tie"`
 	Tieds  []xmlTie   `xml:"notations>tied"`
+	Slurs  []xmlSlur  `xml:"notations>slur"`
 	Lyrics []xmlLyric `xml:"lyric"`
+}
+
+type xmlSlur struct {
+	Type string `xml:"type,attr"`
 }
 
 type xmlPitch struct {
@@ -78,7 +82,7 @@ type xmlLyric struct {
 	Text     string `xml:"text"`
 }
 
-var keyRE = regexp.MustCompile(`(?i)[=＝]\s*([A-G])\s*([#♯b♭]?)\s*([0-9])?`)
+var keyRE = regexp.MustCompile(`(?i)[=＝]\s*([#♯b♭]?)\s*([A-G])\s*([#♯b♭]?)\s*([0-9])?`)
 
 // ParseMusicXML turns a MusicXML score (as written by Dolce) into a Song.
 // It keeps the first lyric verse, merges ties into one long note, and drops
@@ -124,6 +128,7 @@ func ParseMusicXML(data []byte, opts MusicXMLOptions) (Song, error) {
 
 	var notes []Note
 	last := -1
+	inSlur := false
 	for _, m := range part.Measures {
 		for _, n := range m.Notes {
 			if n.Grace != nil || n.Chord != nil || n.Rest != nil || n.Dur <= 0 {
@@ -142,16 +147,33 @@ func ParseMusicXML(data []byte, opts MusicXMLOptions) (Song, error) {
 				continue
 			}
 			lyric := lyricOf(n)
-			if lyric == "" {
+			if lyric == "" && inSlur && last >= 0 {
+				// Inside a slur with no new syllable: a melisma continuation.
+				// Keep its own pitch and mark it "-" so the singer carries the
+				// vowel across the note instead of re-articulating the word.
+				notes = append(notes, Note{MIDI: midi, Beats: beats, Lyric: "-"})
+				last = len(notes) - 1
+			} else if lyric == "" {
 				// Intro notes and OCR fragments (e.g. stray Latin letters) have
 				// no singable syllable: hold the previous one instead.
 				if last >= 0 && notes[last].Beats+beats <= 16 {
 					notes[last].Beats += beats
 				}
 				continue
+			} else {
+				notes = append(notes, Note{MIDI: midi, Beats: beats, Lyric: lyric})
+				last = len(notes) - 1
 			}
-			notes = append(notes, Note{MIDI: midi, Beats: beats, Lyric: lyric})
-			last = len(notes) - 1
+			for _, sl := range n.Slurs {
+				if sl.Type == "stop" {
+					inSlur = false
+				}
+			}
+			for _, sl := range n.Slurs {
+				if sl.Type == "start" {
+					inSlur = true
+				}
+			}
 		}
 	}
 	if len(notes) == 0 {
@@ -179,7 +201,6 @@ func ParseMusicXML(data []byte, opts MusicXMLOptions) (Song, error) {
 		shift += tonic - 60
 	}
 	transpose(notes, shift)
-	foldRange(notes)
 
 	return Song{Name: name, Artist: strings.TrimSpace(opts.Artist), BPM: bpm, Notes: notes}, nil
 }
@@ -226,16 +247,24 @@ func parseKeyMidi(s string) (int, bool) {
 	if m == nil {
 		return 0, false
 	}
-	pc := map[string]int{"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[strings.ToUpper(m[1])]
-	switch m[2] {
+	lead, trail := m[1], m[3]
+	if lead != "" && trail != "" {
+		return 0, false
+	}
+	acc := trail
+	if acc == "" {
+		acc = lead
+	}
+	pc := map[string]int{"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[strings.ToUpper(m[2])]
+	switch acc {
 	case "#", "♯":
 		pc++
 	case "b", "♭":
 		pc--
 	}
 	octave := 4
-	if m[3] != "" {
-		if v, err := strconv.Atoi(m[3]); err == nil && v >= 0 && v <= 9 {
+	if m[4] != "" {
+		if v, err := strconv.Atoi(m[4]); err == nil && v >= 0 && v <= 9 {
 			octave = v
 		}
 	}
@@ -305,27 +334,5 @@ func transpose(notes []Note, semitones int) {
 	}
 	for i := range notes {
 		notes[i].MIDI += semitones
-	}
-}
-
-// foldRange moves the whole melody by octaves until its median sits in a
-// comfortable female range. OMR tools frequently pick the wrong octave.
-func foldRange(notes []Note) {
-	if len(notes) == 0 {
-		return
-	}
-	midis := make([]int, len(notes))
-	for i, n := range notes {
-		midis[i] = n.MIDI
-	}
-	sort.Ints(midis)
-	median := midis[len(midis)/2]
-	for median < 55 {
-		transpose(notes, 12)
-		median += 12
-	}
-	for median > 79 {
-		transpose(notes, -12)
-		median -= 12
 	}
 }

@@ -106,3 +106,11 @@ func TestParseMusicXMLMergesSingletonNonHanLyrics(t *testing.T) {
 		t.Fatalf("second note lyric = %q, want 中", song.Notes[1].Lyric)
 	}
 }
+
+func TestParseKeyMidiLeadingFlat(t *testing.T) {
+	for _, in := range []string{"1=bD", "1=♭D", "1=Db", "1=D♭"} {
+		if got, ok := parseKeyMidi(in); !ok || got != 61 {
+			t.Fatalf("parseKeyMidi(%q) = %d,%v want 61,true", in, got, ok)
+		}
+	}
+}

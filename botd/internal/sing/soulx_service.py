@@ -37,7 +37,8 @@ def build_target(syllables):
         if not ch:
             continue
         ms = max(30, int(s.get("ms", 0)))
-        toks.append({"ch": ch, "midi": int(s["midi"]), "ms": ms, "py": s.get("py", "")})
+        toks.append({"ch": ch, "midi": int(s["midi"]), "ms": ms, "py": s.get("py", ""),
+                     "ntype": int(s.get("ntype", 2))})
         total += ms
     if not toks:
         raise ValueError("no syllables")
@@ -47,7 +48,7 @@ def build_target(syllables):
         text.append(t["ch"])
         phoneme.append("zh_" + t["py"])
         pitch.append(str(t["midi"]))
-        ntype.append("2")
+        ntype.append(str(t.get("ntype", 2)))
         f0.extend([midi_hz(t["midi"])] * int(round(t["ms"] * 0.28)))
     expected = int(round(total * 0.28))
     if len(f0) < expected:
@@ -67,21 +68,22 @@ def build_target(syllables):
     }]
 
 
-def render(syllables):
-    cfg = load_cfg()
-    # pinyin mapping must run inside the SoulX venv: import here so the server
-    # starts even on machines without pypinyin (it fails per request instead).
-    from pypinyin import lazy_pinyin, Style
+def chunk_syllables(mapped, chunk_ms):
+    """Split into <=chunk_ms groups, never splitting a syllable."""
+    chunks, cur, acc = [], [], 0
+    for s in mapped:
+        if cur and acc + s["ms"] > chunk_ms:
+            chunks.append(cur)
+            cur, acc = [], 0
+        cur.append(s)
+        acc += s["ms"]
+    if cur:
+        chunks.append(cur)
+    return chunks
 
-    mapped = []
-    for s in syllables:
-        ch = str(s.get("ch", "")).strip()
-        if not ch:
-            continue
-        py = lazy_pinyin(ch, style=Style.TONE3, neutral_tone_with_five=True)[0]
-        mapped.append({"ch": ch, "midi": int(s["midi"]), "ms": int(s["ms"]), "py": py})
+
+def render_chunk(cfg, mapped):
     target = build_target(mapped)
-
     work = tempfile.mkdtemp(prefix="svs-")
     try:
         target_path = os.path.join(work, "target.json")
@@ -100,6 +102,7 @@ def render(syllables):
         ]
         env = dict(os.environ)
         env["PYTHONPATH"] = cfg["source"]
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         res = subprocess.run(cmd, cwd=cfg["source"], env=env, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or "")[-1500:])
@@ -108,6 +111,98 @@ def render(syllables):
             return fh.read()
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _fade(samples, rate, fade_ms):
+    """Linear fade in/out on a 16-bit mono sample array (little endian)."""
+    if fade_ms <= 0:
+        return
+    n = min(int(rate * fade_ms / 1000), len(samples) // 2)
+    for i in range(n):
+        g = i / max(1, n)
+        for off in (2 * i, 2 * i + 1):
+            v = int.from_bytes(samples[off:off + 2], "little", signed=True)
+            samples[off:off + 2] = int(v * g).to_bytes(2, "little", signed=True)
+    for i in range(n):
+        g = i / max(1, n)
+        j = len(samples) - 2 * (i + 1)
+        v = int.from_bytes(samples[j:j + 2], "little", signed=True)
+        samples[j:j + 2] = int(v * g).to_bytes(2, "little", signed=True)
+
+
+def concat_wavs(wavs, fade_ms=20):
+    import io
+    import wave as _wave
+    out = io.BytesIO()
+    writer = None
+    params = None
+    for data in wavs:
+        with _wave.open(io.BytesIO(data), "rb") as r:
+            p = r.getparams()
+            frames = r.readframes(r.getnframes())
+        if writer is None:
+            params = p
+            writer = _wave.open(out, "wb")
+            writer.setnchannels(p.nchannels)
+            writer.setsampwidth(p.sampwidth)
+            writer.setframerate(p.framerate)
+        if p.sampwidth == 2 and p.nchannels == 1:
+            buf = bytearray(frames)
+            _fade(buf, p.framerate, fade_ms)
+            frames = bytes(buf)
+        writer.writeframes(frames)
+    if writer is not None:
+        writer.close()
+    return out.getvalue()
+
+
+def render(syllables):
+    cfg = load_cfg()
+    # Use the model's own g2p so phonemes match the phone set exactly (it
+    # writes ü as "u:", e.g. 女 -> nu:3; pypinyin would give "nv3" and the
+    # model's phone table has no such key). Falls back to pypinyin if g2p is
+    # unavailable.
+    if cfg.get("source") and cfg["source"] not in sys.path:
+        sys.path.insert(0, cfg["source"])
+    try:
+        from preprocess.tools.g2p import g2p_mandarin
+    except Exception:
+        g2p_mandarin = None
+    from pypinyin import lazy_pinyin, Style
+
+    def phoneme_for(ch):
+        if g2p_mandarin is not None:
+            try:
+                out = g2p_mandarin(ch)
+                if out:
+                    return out[0]
+            except Exception:
+                pass
+        return lazy_pinyin(ch, style=Style.TONE3, neutral_tone_with_five=True)[0].replace("v", "u:")
+
+    mapped = []
+    for s in syllables:
+        ch = str(s.get("ch", "")).strip()
+        if not ch:
+            continue
+        midi = int(s["midi"])
+        ms = int(s["ms"])
+        mapped.append({"ch": ch, "midi": midi, "ms": ms, "py": phoneme_for(ch),
+                       "ntype": 3 if s.get("melisma") else 2})
+    if not mapped:
+        raise RuntimeError("no syllables")
+
+    total_ms = sum(s["ms"] for s in mapped)
+    limit = int(cfg.get("max_ms", 360000))
+    if total_ms > limit:
+        raise RuntimeError("歌曲太长（%ds），先切到 %d 秒内" % (total_ms // 1000, limit // 1000))
+
+    # Long songs OOM the 8 GB card in one pass (attention is O(n^2)); render
+    # in <=chunk_ms pieces and splice with short fades.
+    chunk_ms = int(cfg.get("chunk_ms", 40000))
+    chunks = chunk_syllables(mapped, chunk_ms)
+    wavs = [render_chunk(cfg, c) for c in chunks]
+    return wavs[0] if len(wavs) == 1 else concat_wavs(wavs)
 
 
 class Handler(BaseHTTPRequestHandler):

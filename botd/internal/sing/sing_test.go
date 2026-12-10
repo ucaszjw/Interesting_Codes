@@ -380,3 +380,17 @@ func TestWorkerEnv(t *testing.T) {
 		t.Fatalf("provider env missing in %v", env)
 	}
 }
+
+func TestTransposedShiftsMIDI(t *testing.T) {
+	s := Song{Name: "t", BPM: 60, Transpose: -12, Notes: []Note{{MIDI: 72, Beats: 1, Lyric: "啊"}}}
+	got := Transposed(s)
+	if got.Notes[0].MIDI != 60 {
+		t.Fatalf("midi = %d, want 60", got.Notes[0].MIDI)
+	}
+	if s.Notes[0].MIDI != 72 {
+		t.Fatalf("source mutated: %d", s.Notes[0].MIDI)
+	}
+	if Transposed(Song{Name: "x"}).Notes != nil {
+		t.Fatal("zero transpose should not touch notes")
+	}
+}

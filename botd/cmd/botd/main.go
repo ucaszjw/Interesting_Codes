@@ -237,6 +237,7 @@ var toolDefs = []llm.Tool{
           "name":{"type":"string","description":"歌名"},
           "artist":{"type":"string","description":"可选，歌手；同名歌不同版本时用它区分"},
           "bpm":{"type":"number","description":"速度，常用 80~140"},
+          "transpose":{"type":"integer","description":"可选，整体移调半音数；男声谱常填 -12"},
           "notes":{"type":"array","description":"按时间顺序的音符，每个元素一个音节","items":{"type":"object","properties":{
             "midi":{"type":"integer","description":"MIDI 音高：60=C4、62=D4、64=E4、65=F4、67=G4、69=A4、72=C5"},
             "beats":{"type":"number","description":"时值（拍），常用 0.5、1、2"},
@@ -250,12 +251,13 @@ var toolDefs = []llm.Tool{
 			"比 read_image 准：自动下载、识别音高/时值/歌词、按谱面调号移调、写入曲库。点歌找谱时优先用它。" +
 			"只用于简谱（1234567）；五线谱请用 add_song。图片要清晰、最好是带歌词的简谱。",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
-          "url":{"type":"string","description":"简谱图片的 http(s) 直链"},
+          "url":{"type":"string","description":"简谱图片：http(s) 直链；用户刚在群里发了图时填 last，用本会话最近一张图"},
           "title":{"type":"string","description":"可选，歌名；不给就用谱面标题"},
           "artist":{"type":"string","description":"可选，歌手；同名歌不同版本时用它区分"},
-          "key":{"type":"string","description":"可选，谱面调号，如 1=A、1=G；不给就从图里认"},
-          "bpm":{"type":"number","description":"可选，速度；不给按 72"}
-        },"required":["url"]}`),
+          "key":{"type":"string","description":"可选，谱面调号，如 1=A、1=G；可带八度如 1=♭D3，不给就从图里认"},
+          "bpm":{"type":"number","description":"可选，速度；不给按 72"},
+          "transpose":{"type":"integer","description":"可选，整体移调半音数；男声谱常偏低八度，可填 -12"}
+        }}`),
 	}},
 	{Type: "function", Function: llm.ToolFunction{
 		Name: "edit_image",
@@ -981,10 +983,11 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			return "曲库文件没配置（config.toml [sing] song_file）"
 		}
 		var args struct {
-			Name   string  `json:"name"`
-			Artist string  `json:"artist"`
-			BPM    float64 `json:"bpm"`
-			Notes  []struct {
+			Name      string  `json:"name"`
+			Artist    string  `json:"artist"`
+			BPM       float64 `json:"bpm"`
+			Transpose int     `json:"transpose"`
+			Notes     []struct {
 				MIDI  float64 `json:"midi"`
 				Beats float64 `json:"beats"`
 				Lyric string  `json:"lyric"`
@@ -993,7 +996,7 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
 			return "参数错误：" + err.Error()
 		}
-		song := sing.Song{Name: strings.TrimSpace(args.Name), Artist: strings.TrimSpace(args.Artist), BPM: args.BPM}
+		song := sing.Song{Name: strings.TrimSpace(args.Name), Artist: strings.TrimSpace(args.Artist), BPM: args.BPM, Transpose: args.Transpose}
 		for _, n := range args.Notes {
 			song.Notes = append(song.Notes, sing.Note{
 				MIDI:  int(n.MIDI + 0.5),
@@ -1021,18 +1024,32 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			return "曲库文件没配置（config.toml [sing] song_file）"
 		}
 		var args struct {
-			URL    string  `json:"url"`
-			Title  string  `json:"title"`
-			Artist string  `json:"artist"`
-			Key    string  `json:"key"`
-			BPM    float64 `json:"bpm"`
+			URL       string  `json:"url"`
+			Title     string  `json:"title"`
+			Artist    string  `json:"artist"`
+			Key       string  `json:"key"`
+			BPM       float64 `json:"bpm"`
+			Transpose int     `json:"transpose"`
 		}
-		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || strings.TrimSpace(args.URL) == "" {
-			return "缺少 url"
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
+			return "参数不对：" + err.Error()
 		}
-		_, data, err := b.images.Fetch(ctx, strings.TrimSpace(args.URL), "")
-		if err != nil {
-			return "下载简谱失败：" + err.Error()
+		url := strings.TrimSpace(args.URL)
+		var data []byte
+		switch {
+		case url == "" || strings.EqualFold(url, "last") || strings.EqualFold(url, "attach") ||
+			strings.EqualFold(url, "attachment") || url == "附件" || url == "群图":
+			img, ok := b.recentImage(sessionKey, 1)
+			if !ok {
+				return "这个会话里还没收到过图片，没法识谱；让对方发一张简谱图，或给 http 直链"
+			}
+			data = img.data
+		default:
+			_, body, err := b.images.Fetch(ctx, url, "")
+			if err != nil {
+				return "下载简谱失败：" + err.Error()
+			}
+			data = body
 		}
 		path, cleanup, err := b.writeScoreImage(ctx, data)
 		if err != nil {
@@ -1056,6 +1073,9 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			}
 		}
 		song, err := sing.ParseMusicXML(xmlData, sing.MusicXMLOptions{Name: args.Title, Artist: args.Artist, BPM: bpm, Key: key})
+		if err == nil {
+			song.Transpose = args.Transpose
+		}
 		if err != nil {
 			return "识谱结果解析失败：" + err.Error()
 		}

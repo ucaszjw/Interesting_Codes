@@ -1557,3 +1557,34 @@ func TestSingAsksWhichVersionForSameTitle(t *testing.T) {
 		t.Fatal("render was not called")
 	}
 }
+
+func TestOMRJianpuToolUsesLastImage(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+	b.dolce = fakeOMR{xml: []byte(testOMRXML)}
+
+	var img bytes.Buffer
+	src := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	if err := png.Encode(&img, src); err != nil {
+		t.Fatal(err)
+	}
+	b.rememberImages("qq:g:100", []core.ImageAttachment{{MimeType: "image/png", Data: img.Bytes()}})
+
+	out := b.runTool(context.Background(), llm.ToolCall{Name: "omr_jianpu", Arguments: `{"url":"last","title":"附件歌","bpm":60}`}, nil, nil, "qq:g:100", "1")
+	if !strings.Contains(out, "识谱完成") || !strings.Contains(out, "附件歌") {
+		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestOMRJianpuToolWithoutImage(t *testing.T) {
+	b, _ := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {})
+	b.cfg.QQ.AdminIDs = "1"
+	b.songFile = filepath.Join(t.TempDir(), "songs.json")
+	b.dolce = fakeOMR{xml: []byte(testOMRXML)}
+
+	out := b.runTool(context.Background(), llm.ToolCall{Name: "omr_jianpu", Arguments: `{"url":"last"}`}, nil, nil, "qq:g:100", "1")
+	if !strings.Contains(out, "没收到过图片") {
+		t.Fatalf("out = %q", out)
+	}
+}

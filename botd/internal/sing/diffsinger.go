@@ -122,6 +122,7 @@ func (d *DiffSinger) Render(ctx context.Context, name string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("没有这首歌：%s", name)
 	}
+	s = Transposed(s)
 	dir := d.Dir
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs

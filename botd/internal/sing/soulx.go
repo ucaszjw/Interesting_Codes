@@ -33,18 +33,20 @@ type SoulX struct {
 // duration. Melisma continuations ("-" in the catalog) are folded into the
 // previous syllable's duration.
 type SoulXSyllable struct {
-	Ch   string `json:"ch"`
-	MIDI int    `json:"midi"`
-	MS   int    `json:"ms"`
+	Melisma bool   `json:"melisma,omitempty"`
+	Ch      string `json:"ch"`
+	MIDI    int    `json:"midi"`
+	MS      int    `json:"ms"`
 }
 
 type soulxRequest struct {
 	Syllables []SoulXSyllable `json:"syllables"`
 }
 
-// BuildSoulXSyllables flattens a song into syllable tokens. A "-" lyric
-// continues the previous syllable (melisma): the note adds time to that
-// syllable instead of starting a new one.
+// BuildSoulXSyllables flattens a song into syllable tokens. A "-" lyric is
+// a melisma continuation: it keeps the previous syllable's character but gets
+// its own MIDI pitch, so the model can carry the vowel across a new note
+// instead of the pitch change being dropped.
 func BuildSoulXSyllables(s Song) []SoulXSyllable {
 	bpm := s.BPM
 	if bpm <= 0 {
@@ -60,7 +62,7 @@ func BuildSoulXSyllables(s Song) []SoulXSyllable {
 			if len(out) == 0 {
 				continue
 			}
-			out[len(out)-1].MS += ms
+			out = append(out, SoulXSyllable{Ch: out[len(out)-1].Ch, MIDI: n.MIDI, MS: ms, Melisma: true})
 			continue
 		}
 		out = append(out, SoulXSyllable{Ch: n.Lyric, MIDI: n.MIDI, MS: ms})
@@ -81,8 +83,16 @@ func (s *SoulX) Cached(name string) bool {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	_, err := os.Stat(filepath.Join(dir, song.slug()+"-soulx-v1.mp3"))
+	_, err := os.Stat(filepath.Join(dir, soulxCacheName(song)))
 	return err == nil
+}
+
+// soulxCacheVersion is bumped whenever the synthesis semantics change, so old
+// renders (e.g. produced before note_type=3 was used for melisma) are ignored.
+const soulxCacheVersion = "v2"
+
+func soulxCacheName(s Song) string {
+	return s.slug() + "-soulx-" + soulxCacheVersion + ".mp3"
 }
 
 // Render produces (and caches) an MP3 for the named song.
@@ -91,11 +101,12 @@ func (s *SoulX) Render(ctx context.Context, name string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("没有这首歌：%s", name)
 	}
+	song = Transposed(song)
 	dir := s.Dir
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	cache := filepath.Join(dir, song.slug()+"-soulx-v1.mp3")
+	cache := filepath.Join(dir, soulxCacheName(song))
 	if data, err := os.ReadFile(cache); err == nil {
 		return data, nil
 	}

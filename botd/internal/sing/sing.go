@@ -37,6 +37,22 @@ type Song struct {
 	Artist string  `json:"artist,omitempty"`
 	BPM    float64 `json:"bpm"`
 	Notes  []Note  `json:"notes"`
+	// Transpose shifts every note by this many semitones at render time.
+	// Male-voice jianpu is often written an octave above the sung register.
+	Transpose int `json:"transpose,omitempty"`
+}
+
+// Transposed returns s with every note shifted by s.Transpose semitones.
+func Transposed(s Song) Song {
+	if s.Transpose == 0 {
+		return s
+	}
+	out := s
+	out.Notes = append([]Note(nil), s.Notes...)
+	for i := range out.Notes {
+		out.Notes[i].MIDI += s.Transpose
+	}
+	return out
 }
 
 // Label is how a song is shown and looked up: "title" or "title - artist".
@@ -158,6 +174,7 @@ func (r *Renderer) Render(ctx context.Context, name string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("sing: unknown song %q", name)
 	}
+	song = Transposed(song)
 	if r.TTS == nil || strings.TrimSpace(r.FFmpeg) == "" {
 		return nil, fmt.Errorf("sing: tts or ffmpeg missing")
 	}
