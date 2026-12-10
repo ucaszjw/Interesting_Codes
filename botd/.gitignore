@@ -7,3 +7,6 @@ logs/
 .ssh/
 start-hidden.vbs
 task-botd.xml
+.gocache*/
+.brewcache/
+dist/

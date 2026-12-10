@@ -74,7 +74,8 @@ group_id = 341353242
 
 [sing]
 enabled = true
-# tts = 逐字 TTS 变调念唱（零额外依赖）；diffsinger = 本地 ONNX 歌声合成（需另装）
+# tts = 逐字 TTS 变调念唱（零额外依赖）；diffsinger = 本地 ONNX 歌声合成（需另装）；
+# soulx = SoulX-Singer 按谱面音高唱歌（Windows + WSL2 CUDA，效果最好，需另装）
 backend = "tts"
 # 留空则从 PATH 里找 ffmpeg
 ffmpeg = ""
@@ -89,6 +90,9 @@ diffsinger_steps = 100
 # ONNX Runtime 执行后端，留空 = CPU。Windows + NVIDIA 可用 CUDAExecutionProvider（需 onnxruntime-gpu），
 # 不想装 CUDA 就用 DmlExecutionProvider（onnxruntime-directml）。多个用逗号分隔，如 CUDAExecutionProvider,CPUExecutionProvider
 diffsinger_providers = ""
+# backend = "soulx" 时使用：WSL2 里常驻的 SoulX 歌声服务（部署见 README「SoulX 歌声后端」）
+# Windows 访问 WSL 的 127.0.0.1 是自动转发的，服务默认监听 9898
+soulx_url = "http://127.0.0.1:9898"
 # 本地识谱（Dolce CLI）：简谱图片 -> MusicXML -> 曲库，留空则 omr_jianpu 不可用
 # 下载 https://github.com/lodebar2026/dolce/releases 的对应包（macOS: dolce-cli-*-darwin-arm64.tar.gz；Windows: dolce-cli-*-win32-x64.zip），解压到 data/dolce/
 dolce_bin = "data/dolce/dolce-cli-0.9.0-darwin-arm64/dolce"

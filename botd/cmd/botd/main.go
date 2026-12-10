@@ -103,6 +103,7 @@ type Config struct {
 		DiffSingerSteps     int    `toml:"diffsinger_steps"`
 		DiffSingerProviders string `toml:"diffsinger_providers"`
 		DolceBin            string `toml:"dolce_bin"`
+		SoulXURL            string `toml:"soulx_url"`
 	} `toml:"sing"`
 
 	Health struct {
@@ -396,6 +397,14 @@ func main() {
 					b.singFallback = ttsSinger
 					slog.Info("sing ready", "backend", "diffsinger", "dir", base, "cache", dir, "steps", cfg.Sing.DiffSingerSteps, "providers", cfg.Sing.DiffSingerProviders)
 				}
+			} else if strings.EqualFold(strings.TrimSpace(cfg.Sing.Backend), "soulx") {
+				url := strings.TrimSpace(cfg.Sing.SoulXURL)
+				if url == "" {
+					url = "http://127.0.0.1:9898"
+				}
+				b.singer = &sing.SoulX{URL: url, FFmpeg: ffmpeg, Dir: dir}
+				b.singFallback = ttsSinger
+				slog.Info("sing ready", "backend", "soulx", "url", url, "cache", dir)
 			} else {
 				slog.Info("sing ready", "backend", "tts", "ffmpeg", ffmpeg, "cache", dir)
 			}
@@ -1373,7 +1382,7 @@ var helpEntries = []helpEntry{
 	{section: "其他", usage: "/tts on|off", desc: "开关本会话的语音回复",
 		detail: "用法：/tts 看状态；/tts off 之后只发文字。\n开关只影响当前会话并存盘；对局进行中强制文字。"},
 	{section: "其他", usage: "/sing [序号或曲名]", desc: "点一首歌（会唱得很抽象）",
-		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 DiffSinger 后端时是真正的歌声合成，没有就退化成逐字变调念唱；长短都能生成（长的会久一点），群内 60 秒冷却，失败会回文字。"},
+		detail: "用法：/sing 看曲库（带序号、标注是否已生成）；/sing 2 或 /sing 小星星 直接出歌。\n同名歌按「歌名 - 歌手」区分：只报歌名又有多个版本时，会列出候选让你选；也可以直接 /sing 歌名 - 歌手。曲库里没有的名字，会让 bot 先搜简谱图、用本地识谱引擎（Dolce）识别后加进曲库（只有管理员能加），识别不了再退回读图/文字谱。\n有 SoulX/DiffSinger 后端时是真正的歌声合成（SoulX 按谱面音高唱，DiffSinger 走 ONNX），没有就退化成逐字变调念唱；长短都能生成（长的会久一点），群内 60 秒冷却，失败会回文字。"},
 	{section: "其他", usage: "/compress", desc: "立刻把旧消息压成摘要", aliases: []string{"compact"},
 		detail: "用法：/compress\n不等 token 超限，直接把旧消息交给模型总结，保留最近若干条原文。"},
 	{section: "其他", usage: "/help [命令]", desc: "命令列表或单条细节",

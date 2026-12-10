@@ -64,7 +64,10 @@ def main():
         samples = np.asarray(wav, dtype=np.float32).squeeze()
         wavfile.write(req["out"], hparams["audio_sample_rate"], (samples * 32767).astype(np.int16))
         trace("saved")
+    # onnxruntime DirectML teardown can hang for minutes on Windows; exit hard.
     print(json.dumps({"ok": True}), file=REAL_STDOUT)
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
@@ -72,4 +75,5 @@ if __name__ == "__main__":
         main()
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": str(exc)}), file=REAL_STDOUT)
-        sys.exit(1)
+        sys.stdout.flush()
+        os._exit(1)

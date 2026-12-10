@@ -14,7 +14,7 @@
 - **表情库**：群里见到的图片自动入库，视觉模型打标；动图会先抽关键帧再标注；`/emo` 按关键词发。
 - **图片**：搜索、抓取、裁剪/缩放/锐化、发送前视觉核对（`send_image`、`edit_image`）。
 - **语音**：TTS 回复（按概率）、`/tts on|off` 控制；语音消息走 QQ 自带 ASR，首次失败会自动重试。
-- **唱歌 `/sing`**：曲库点歌，两种后端（逐字 TTS 变调 / 本地 DiffSinger ONNX），支持 GPU 执行后端。
+- **唱歌 `/sing`**：曲库点歌，三种后端（逐字 TTS 变调 / 本地 DiffSinger ONNX / WSL2 里的 SoulX-Singer 按谱面音高真唱）。
 - **识谱**：`omr_jianpu` 用 Dolce CLI 把简谱图片转成 MusicXML 再进曲库；`/sing` 遇到库外歌名会自动找谱。
 - **与其他 bot 对局**：猜 MC 生物 / 猜单词 / 猜成语等，自动补 @、对局中禁语音、命令必须最前。
 - **定时任务**：cron 发提示词或字面消息（可 @ 指定人）。
@@ -120,9 +120,10 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o b
 | `[stickers]` | `dir` / `max` / `auto_label` | 表情库 |
 | `[chat]` | `persona` / `prompts_dir` / `sessions_dir` | 人设与提示词、会话目录 |
 | | `history_max_tokens` / `keep_recent_messages` / `summary_max_chars` | 压缩阈值、保留条数、摘要长度 |
-| `[sing]` | `enabled` / `backend` | 唱歌开关；`tts` 或 `diffsinger` |
+| `[sing]` | `enabled` / `backend` | 唱歌开关；`tts` / `diffsinger` / `soulx` |
 | | `ffmpeg` / `cache_dir` / `max_seconds` / `cooldown_seconds` | 路径、缓存、时长上限（0=不限）、点歌冷却 |
 | | `diffsinger_dir` / `diffsinger_python` / `diffsinger_steps` / `diffsinger_providers` | DiffSinger 后端 |
+| | `soulx_url` | SoulX 服务地址（默认 `http://127.0.0.1:9898`） |
 | | `dolce_bin` / `song_file` | 识谱 CLI、曲库 JSON |
 | `[health]` | `interval_seconds` / `disabled` / `auto_heal` / `napcat_container` / `docker_desktop_path` | 账号健康检查与容器自愈 |
 
@@ -203,6 +204,48 @@ group_id = 123456789
 - 每个字调一次 TTS，测出基频后按目标音高变调，再按拍长裁剪拼接。
 - 零额外模型，依赖 ffmpeg，音色就是 `[tts] voice`。
 - 生成后缓存到 `data/songs/<歌名>-<voice>-v2.mp3`。
+
+### 后端 C：SoulX-Singer（WSL2 + CUDA，效果最好）
+
+按谱面音高逐字演唱（不是变调念唱），需要 Windows + WSL2 + NVIDIA 显卡。模型和运行环境放在 WSL2 里，bot 通过 `http://127.0.0.1:9898` 调用（Windows 访问 WSL 的 `127.0.0.1` 是自动转发的）。
+
+1. 按 [astrbot_plugin_feiyu_voice](https://github.com/Esmerubphire/astrbot_plugin_feiyu_voice) 的 `server/setup_runtime.py` 装好 `--backend cuda --engine svs` 的运行时，并从 ModelScope 拉 `Esmerubphire/FeiyuVoice-SoulX-Singer` 到 `server/models/`。
+2. 先跑一次 `preprocess.pipeline` 生成参考音色（`prompt_wav` + `metadata.json`），把两者固化到 `~/svs-prompt/`。
+3. 把仓库里的 `internal/sing/soulx_service.py` 和一份 `config.json` 放到 `~/svs-service/`：
+
+```json
+{
+  "port": 9898,
+  "device": "cuda",
+  "python": "/home/<user>/.local/share/feiyu-voice/cuda/svs/venv/bin/python",
+  "source": "/home/<user>/.local/share/feiyu-voice/cuda/svs/source",
+  "model": "/home/<user>/feiyu2/server/models/SoulX-Singer/model.pt",
+  "prompt_wav": "/home/<user>/svs-prompt/vocal.wav",
+  "prompt_meta": "/home/<user>/svs-prompt/metadata.json",
+  "phoneset": "<source>/soulxsinger/utils/phoneme/phone_set.json"
+}
+```
+
+4. 用 systemd 用户服务常驻（WSL 里 `loginctl enable-linger $USER`，否则 ssh 一断进程就被收走）：
+
+```ini
+# ~/.config/systemd/user/soulx.service
+[Unit]
+Description=SoulX Singer HTTP service
+After=network.target
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/svs-service
+ExecStart=/home/<user>/.local/share/feiyu-voice/cuda/svs/venv/bin/python /home/<user>/svs-service/soulx_service.py
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now soulx` 后 `curl http://127.0.0.1:9898/health` 应返回 `{"ok":true}`。`config.toml` 里设 `backend = "soulx"`、`soulx_url = "http://127.0.0.1:9898"`，重启 botd。
+
+`POST /render` 接收 `{"syllables":[{"ch":"窗","midi":76,"ms":789}, ...]}`，把每个字按给定音高和时长唱出来；曲库里的 `-`（一字多音）会并入前一个字的时长。渲染一首 50 秒的歌约 1 分钟，结果缓存在 `data/songs/<歌名>-soulx-v1.mp3`。
 
 ### 后端 B：DiffSinger（本地 ONNX）
 
