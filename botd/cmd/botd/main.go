@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1087,8 +1088,17 @@ func (b *bot) runTool(ctx context.Context, tc llm.ToolCall, p core.Platform, rep
 			seconds += n.Beats * 60 / song.BPM
 		}
 		slog.Info("song omr", "name", song.Name, "notes", len(song.Notes), "seconds", seconds)
-		return fmt.Sprintf("识谱完成：《%s》，%d 个音，约 %.1f 秒。直接 /sing %s 试；音高不对就把调号告诉本鲸，我重新移调",
-			song.Name, len(song.Notes), seconds, song.Name)
+		midis := make([]int, 0, len(song.Notes))
+		for _, n := range song.Notes {
+			midis = append(midis, n.MIDI+song.Transpose)
+		}
+		sort.Ints(midis)
+		median := ""
+		if len(midis) > 0 {
+			median = sing.MIDIName(midis[len(midis)/2])
+		}
+		return fmt.Sprintf("识谱完成：《%s》，%d 个音，约 %.1f 秒，中位音高 %s，transpose %d。直接 /sing %s 试；音高不对就调 transpose（男声谱常填 -12）",
+			song.Name, len(song.Notes), seconds, median, song.Transpose, song.Name)
 	case "edit_image":
 		var args struct {
 			Source  string    `json:"source"`

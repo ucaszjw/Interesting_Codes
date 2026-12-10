@@ -42,6 +42,15 @@ type Song struct {
 	Transpose int `json:"transpose,omitempty"`
 }
 
+// MIDIName renders a MIDI number as scientific pitch, e.g. 60 -> "C4".
+func MIDIName(m int) string {
+	names := [...]string{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
+	if m < 0 || m > 127 {
+		return "?"
+	}
+	return fmt.Sprintf("%s%d", names[m%12], m/12-1)
+}
+
 // Transposed returns s with every note shifted by s.Transpose semitones.
 func Transposed(s Song) Song {
 	if s.Transpose == 0 {
